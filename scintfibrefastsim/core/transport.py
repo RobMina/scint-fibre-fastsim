@@ -1,5 +1,8 @@
 """On-device optical-photon transport of the CRV lookup-table generator (JAX, float32 or float64).
 
+Cross-sections: the rounded rectangle, or a convex polygon (counter.Counter.faces: the triangle, or the sharp box) traced
+face by face; one or two fibers.
+
 A port of the table mode (-c) of CRVStandalone: per bin, photons are generated as WLSPrimaryGeneratorAction does and
 tracked through the strip (counter.Counter) with the Geant4 10.7 optical physics that program uses (optics.py,
 materials.py), and the photons detected by the photodetector at -z on the fiber at -y ("SiPM 0") are histogrammed as

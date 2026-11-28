@@ -4,7 +4,7 @@
 
 | Module | Role |
 |---|---|
-| `counter.Counter` | Parametric strip + two WLS fibres |
+| `counter.Counter` | Parametric strip: rectangular (two WLS fibres) or triangular / sharp-cornered polygon profile (`profile`, `n_fibers`; one fibre at the triangle's centroid) |
 | `binning.Binning` | Photon-source bins |
 | `optics` / `materials` | Geant4-matched optical building blocks; `current` model |
 | `transport` / `run` | JAX device transport and host driver (`stats` includes `package_version`) |
