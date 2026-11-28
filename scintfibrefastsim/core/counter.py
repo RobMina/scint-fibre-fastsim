@@ -11,7 +11,8 @@ The strip is an extrusion along z (``length``, origin at its centre) with a refl
 
 Polygon profiles have sharp corners (``corner_radius`` is not used) and a coating of the same thickness on every
 face. Fibers: ``n_fibers`` = 2 puts them at y = +-fiber_separation/2 (x = 0); 1 puts one fiber at the origin (the
-centroid of the triangle), with fiber_separation 0. Each fiber is double-clad (each cladding ``clad_fraction`` of the
+centroid of the triangle), with fiber_separation 0. ``fiber_x`` moves the fibers and holes along x (e.g. a triangle's
+fiber above its centroid, towards the apex); the bins stay in the strip frame. Each fiber is double-clad (each cladding ``clad_fraction`` of the
 diameter) in an elliptical hole (semi-axes ``hole_rx``, ``hole_ry``), runs the full length plus a fiber guide bar of
 length ``guide_bar`` at each end, and has at each end a photodetector (or, at +z, a reflector or black tape) behind an
 air gap. Every dimension is a parameter; an experiment adapter supplies its own counters.
@@ -45,6 +46,7 @@ class Counter:
     reflector: int = 0
     profile: str = "rect"                # cross-section: PROFILES (module docstring)
     n_fibers: int = 2                    # 2: fibers at y = +-fiber_separation/2; 1: one fiber at the origin
+    fiber_x: float = 0.0                 # fiber (and hole) axis at x = fiber_x
 
     def __post_init__(self):
         if self.reflector not in (0, 1, 2):
@@ -60,13 +62,13 @@ class Counter:
         if self.r_clad2 >= self.hole_ry or self.r_clad2 >= self.hole_rx:
             raise ValueError("the fiber must fit inside its hole")
         if self.profile == "rect":
-            if self.fiber_separation / 2 + self.hole_ry >= self.hy or self.hole_rx >= self.hx:
+            if self.fiber_separation / 2 + self.hole_ry >= self.hy or self.hole_rx + abs(self.fiber_x) >= self.hx:
                 raise ValueError("the fiber holes must lie inside the scintillator")
         else:
             s2 = self.fiber_separation / 2
             for nx, ny, h in self.faces:
                 for yc in ((-s2, s2) if self.n_fibers == 2 else (0.0,)):
-                    if ny * yc + math.hypot(nx * self.hole_rx, ny * self.hole_ry) >= h:
+                    if nx * self.fiber_x + ny * yc + math.hypot(nx * self.hole_rx, ny * self.hole_ry) >= h:
                         raise ValueError("the fiber holes must lie inside the scintillator")
 
     # derived dimensions (the expressions of the Geant4 geometry, same floating-point order)

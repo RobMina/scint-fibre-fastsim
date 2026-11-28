@@ -170,3 +170,35 @@ def test_triangle_generate_completes(dtype):
     assert np.all(r0["ht"].sum(1) == r0["he"].sum(1))
     r2 = generate(c, b, 2, np.arange(b.n_bins(2)), 300, dtype=dtype, seed=2, lanes=256, chunk_iters=400)
     assert r2["complete"].all() and int(r2["nall"].sum()) > 0        # light trapped in the fiber reaches SiPM 0
+
+
+def test_fiber_above_the_centroid():
+    """fiber_x moves the fiber and its hole: the sources avoid the moved hole, fiber-Cerenkov photons start in the
+    moved fiber and reach its SiPM; a hole that leaves the scintillator is refused."""
+    pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from scintfibrefastsim.core.binning import Binning
+    from scintfibrefastsim.core.run import generate
+    c = replace(toy_triangle(length=200.0), fiber_x=2.0)
+    with pytest.raises(ValueError, match="inside the scintillator"):
+        replace(toy_triangle(), fiber_x=10.0)
+    b = Binning({"x": np.array([-1.0, 0.0, 2.0, 4.0, 5.0]), "y": np.array([-0.5, 0.5]),
+                 "z": np.array([-c.half_length, c.half_length])}, {0: ("x", "y", "z")})
+    k = _kernel(c, 0, b)
+    n = 20_000
+    bins = np.arange(4)
+    box = {kk: (np.asarray(v[0], np.float64), np.asarray(v[1], np.float64)) for kk, v in b.boxes(0, bins).items()}
+    _, inside, _ = k.source(jnp.asarray(np.repeat(bins, n)), box, jnp.asarray(np.arange(4 * n, dtype=np.int64)),
+                            k.key_src)
+    frac = np.asarray(inside).reshape(4, n).mean(1)
+    assert frac[0] == 1.0 and frac[1] < 0.1 and frac[2] < 0.1 and frac[3] == 1.0   # hole at x in [0, 4]
+    e = {"z": np.linspace(-c.half_length, c.half_length, 3), "beta": np.array([0.7, 1.0]),
+         "theta": np.array([0.0, math.pi]), "phi": np.array([0.0, math.pi]), "r": np.array([0.0, c.r_core])}
+    b2 = Binning(e, {2: ("beta", "theta", "phi", "r", "z")})
+    k2 = _kernel(c, 2, b2)
+    box2 = {kk: (np.asarray(v[0], np.float64), np.asarray(v[1], np.float64)) for kk, v in b2.boxes(2, [0]).items()}
+    st, _, _ = k2.source(jnp.zeros(1000, jnp.int64), box2, jnp.asarray(np.arange(1000, dtype=np.int64)), k2.key_src)
+    px = np.asarray(st["p"])[:, 0]
+    assert np.all((px >= 2.0) & (px <= 2.0 + c.r_core)) and np.all(np.asarray(st["reg"]) == 5)   # in the core
+    r2 = generate(c, b2, 2, np.arange(b2.n_bins(2)), 300, dtype="float32", seed=2, lanes=256, chunk_iters=400)
+    assert r2["complete"].all() and int(r2["nall"].sum()) > 0

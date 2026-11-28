@@ -292,6 +292,11 @@ class Kernel:
         self.rough = self.model.rough_fiber_air
         self.faces = c.faces                       # polygon profiles: (nx, ny, h) per face; None: rounded rectangle
         self.single = c.n_fibers == 1              # one fiber at the origin
+        self.xf = c.fiber_x                        # fiber (and hole) axis at x = fiber_x (0: the stock x = 0)
+
+    def fx(self, x):
+        """x relative to the fiber axis (the identity for fiber_x = 0, so those counters trace as before)."""
+        return x - self.xf if self.xf else x
 
     # --------------------------------------------------------------------------------------- per-lane properties
     def n_of(self, E):
@@ -310,7 +315,7 @@ class Kernel:
         inf = jnp.asarray(jnp.inf, f)
         eps = self.eps
         yc = jnp.where(fib == 0, -self.s2, self.s2).astype(f)
-        rx, ry = x, y - yc
+        rx, ry = self.fx(x), y - yc
         r1, r2, r3 = self.r
 
         # circles of the lane's fiber
@@ -326,7 +331,7 @@ class Kernel:
 
         # ellipses (both fibers, for the scintillator; the lane's own for the hole)
         def ellipse(yc_, on):
-            X, Y, DX, DY = x / self.ax, (y - yc_) / self.ay, dx / self.ax, dy / self.ay
+            X, Y, DX, DY = rx / self.ax, (y - yc_) / self.ay, dx / self.ax, dy / self.ay
             lo, hi, ok = circle_roots(X, Y, DX, DY, 1.0, on)
             return lo, hi, ok
 
@@ -370,7 +375,7 @@ class Kernel:
         t_epx = jnp.where(dz == 0, inf, t_epx)
         # lateral faces of the gap / window (SiPM box): |x| or |y - yc| = sipm_width / 2
         hw = self.hw
-        tlx = jnp.where(dx > 0, (hw - x) / jnp.where(dx != 0, dx, 1), jnp.where(dx < 0, (-hw - x) / jnp.where(dx != 0, dx, 1), inf))
+        tlx = jnp.where(dx > 0, (hw - rx) / jnp.where(dx != 0, dx, 1), jnp.where(dx < 0, (-hw - rx) / jnp.where(dx != 0, dx, 1), inf))
         tly = jnp.where(dy > 0, (hw - ry) / jnp.where(dy != 0, dy, 1), jnp.where(dy < 0, (-hw - ry) / jnp.where(dy != 0, dy, 1), inf))
         t_lat = jnp.minimum(tlx, tly)
         n_lat = jnp.where((tlx <= tly)[:, None], jnp.stack([jnp.sign(dx), 0 * dx, 0 * dx], -1),
@@ -389,7 +394,7 @@ class Kernel:
             return jnp.stack([(rx + t * dx) / R, (ry + t * dy) / R, 0 * t], -1)
 
         def ell_n(t, yc_):
-            X, Y = (x + t * dx) / (self.ax * self.ax), (y + t * dy - yc_) / (self.ay * self.ay)
+            X, Y = (rx + t * dx) / (self.ax * self.ax), (y + t * dy - yc_) / (self.ay * self.ay)
             return unit(jnp.stack([X, Y, 0 * X], -1))
 
         sc, ho, c2, c1, co, gp, ep = (reg == k for k in (SCINT, HOLE, CLAD2, CLAD1, CORE, GAP, EPOXY))
@@ -479,7 +484,7 @@ class Kernel:
     def helix(self, p, d, pol, yc, R, s):
         """Move along a polygonal helix inside a circle of radius R (every hit a reflection) by path length s."""
         f = self.f
-        rx, ry = p[:, 0], p[:, 1] - yc
+        rx, ry = self.fx(p[:, 0]), p[:, 1] - yc
         dtx, dty, dz = d[:, 0], d[:, 1], d[:, 2]
         lt = jnp.sqrt(dtx * dtx + dty * dty)
         lts = jnp.where(lt > 0, lt, 1)
@@ -526,7 +531,7 @@ class Kernel:
         sgn = jnp.where(jodd, -1.0, 1.0).astype(f)
         npol = jnp.stack([jnp.where(before, ex, sgn * qx), jnp.where(before, ey, sgn * qy),
                           jnp.where(before, ez, sgn * ez)], -1)
-        npos = jnp.stack([nx, ny + yc, p[:, 2] + s * dz], -1)
+        npos = jnp.stack([nx + self.xf if self.xf else nx, ny + yc, p[:, 2] + s * dz], -1)
         nd = jnp.stack([ndx, ndy, dz], -1)
         return npos, nd, unit(npol)
 
@@ -574,11 +579,13 @@ class Kernel:
             z = lo["z"] + U[:, 5] * (hi["z"] - lo["z"])
             # stock: startPosition(minR, separation/2, minZ) + (r, 0, dz), i.e. x = minR + r (the radius is added to
             # the bin's lower edge), in the +y fiber; outer bins start outside the core, even in the hole air
-            x = lo["r"] + r
+            x = lo["r"] + r                                           # from the fiber axis
             p = jnp.stack([x, jnp.full_like(r, self.s2), z], -1)      # single fiber: s2 = 0, the fiber at the origin
             t = jnp.zeros_like(r)
             r1, r2, r3 = self.r
             reg = jnp.where(x < r1, CORE, jnp.where(x < r2, CLAD1, jnp.where(x < r3, CLAD2, HOLE))).astype(jnp.int32)
+            if self.xf:
+                p = p.at[:, 0].add(self.xf)
             fib = jnp.full(lb.shape, 0 if self.single else 1, jnp.int32)   # single fiber: scored on itself
             inside = jnp.ones(lb.shape, bool)
         return dict(p=p, d=mom, e=pol, E=E, t=t, reg=reg, fib=fib), inside, bad
@@ -594,7 +601,7 @@ class Kernel:
             for nx, ny, h in self.faces:
                 ok &= nx * x + ny * y <= h
         for yc in ((0.0,) if self.single else (-self.s2, self.s2)):
-            X, Y = x / self.ax, (y - yc) / self.ay
+            X, Y = self.fx(x) / self.ax, (y - yc) / self.ay
             ok &= X * X + Y * Y >= 1
         return ok
 
@@ -665,7 +672,7 @@ class Kernel:
 
         def tir_at(R, tfar, n1, n2):
             tt = jnp.where(jnp.isfinite(tfar), tfar, 0)
-            hx_ = s["p"][:, 0] + tt * d[:, 0]
+            hx_ = self.fx(s["p"][:, 0]) + tt * d[:, 0]
             hy_ = s["p"][:, 1] - yc + tt * d[:, 1]
             c1 = jnp.abs(hx_ * d[:, 0] + hy_ * d[:, 1]) / R
             s1 = jnp.sqrt(jnp.maximum(1 - c1 * c1, 0))
