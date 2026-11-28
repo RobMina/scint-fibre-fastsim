@@ -181,7 +181,7 @@ def test_fiber_above_the_centroid():
     from scintfibrefastsim.core.run import generate
     c = replace(toy_triangle(length=200.0), fiber_x=2.0)
     with pytest.raises(ValueError, match="inside the scintillator"):
-        replace(toy_triangle(), fiber_x=10.0)
+        replace(toy_triangle(), fiber_x=12.0)
     b = Binning({"x": np.array([-1.0, 0.0, 2.0, 4.0, 5.0]), "y": np.array([-0.5, 0.5]),
                  "z": np.array([-c.half_length, c.half_length])}, {0: ("x", "y", "z")})
     k = _kernel(c, 0, b)
