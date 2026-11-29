@@ -18,7 +18,8 @@ SAMPLED = {0: frozenset("x y z".split()), 1: frozenset("x y z beta".split()),
 class Binning:
     """``edges``: {variable: increasing edges}; ``order``: {sim type: variables, slowest first}.
 
-    Variables: x (>= 0, the strip is mirror symmetric in x), y, z (mm, strip frame); beta (particle speed / c);
+    Variables: x (>= 0 for the rectangle, mirror symmetric in x; a triangle's tables use signed x and y >= 0), y, z
+    (mm, strip frame); beta (particle speed / c);
     theta, phi (rad, photon direction relative to the fiber axis and the x axis); r (mm, distance from the fiber
     axis)."""
     edges: dict

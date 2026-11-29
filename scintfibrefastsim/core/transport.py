@@ -1,5 +1,8 @@
 """On-device optical-photon transport of the CRV lookup-table generator (JAX, float32 or float64).
 
+Cross-sections: the rounded rectangle, or a convex polygon (counter.Counter.faces: the triangle, or the sharp box) traced
+face by face; one or two fibers.
+
 A port of the table mode (-c) of CRVStandalone: per bin, photons are generated as WLSPrimaryGeneratorAction does and
 tracked through the strip (counter.Counter) with the Geant4 10.7 optical physics that program uses (optics.py,
 materials.py), and the photons detected by the photodetector at -z on the fiber at -y ("SiPM 0") are histogrammed as
@@ -287,6 +290,13 @@ class Kernel:
         self.R_plus = self.model.refl_reflector if c.reflector == 1 else 0.0
         self.contact = self.model.fiber_end == "contact"
         self.rough = self.model.rough_fiber_air
+        self.faces = c.faces                       # polygon profiles: (nx, ny, h) per face; None: rounded rectangle
+        self.single = c.n_fibers == 1              # one fiber at the origin
+        self.xf = c.fiber_x                        # fiber (and hole) axis at x = fiber_x (0: the stock x = 0)
+
+    def fx(self, x):
+        """x relative to the fiber axis (the identity for fiber_x = 0, so those counters trace as before)."""
+        return x - self.xf if self.xf else x
 
     # --------------------------------------------------------------------------------------- per-lane properties
     def n_of(self, E):
@@ -305,7 +315,7 @@ class Kernel:
         inf = jnp.asarray(jnp.inf, f)
         eps = self.eps
         yc = jnp.where(fib == 0, -self.s2, self.s2).astype(f)
-        rx, ry = x, y - yc
+        rx, ry = self.fx(x), y - yc
         r1, r2, r3 = self.r
 
         # circles of the lane's fiber
@@ -321,7 +331,7 @@ class Kernel:
 
         # ellipses (both fibers, for the scintillator; the lane's own for the hole)
         def ellipse(yc_, on):
-            X, Y, DX, DY = x / self.ax, (y - yc_) / self.ay, dx / self.ax, dy / self.ay
+            X, Y, DX, DY = rx / self.ax, (y - yc_) / self.ay, dx / self.ax, dy / self.ay
             lo, hi, ok = circle_roots(X, Y, DX, DY, 1.0, on)
             return lo, hi, ok
 
@@ -329,6 +339,8 @@ class Kernel:
         e1lo, e1hi, e1ok = ellipse(self.s2, (surf == S_HOLE) & (fib == 1))
         t_e0 = jnp.where(e0ok & (e0lo > eps), e0lo, inf)
         t_e1 = jnp.where(e1ok & (e1lo > eps), e1lo, inf)
+        if self.single:                                     # no second hole
+            t_e1 = jnp.full_like(t_e1, jnp.inf)
         t_eown_far = jnp.where(fib == 0, jnp.where(e0ok & (e0hi > eps), e0hi, inf),
                                jnp.where(e1ok & (e1hi > eps), e1hi, inf))
 
@@ -348,6 +360,8 @@ class Kernel:
                            jnp.stack([0 * dy, jnp.sign(dy), 0 * dy], -1))
         n_corner = jnp.stack([(qx - ccx) / rc, (qy - ccy) / rc, 0 * qx], -1)
         n_out = jnp.where(corner[:, None], n_corner, n_face)
+        if self.faces is not None:                          # polygon: the first face the ray leaves through
+            t_out, n_out = self.polygon_exit(x, y, dx, dy, inf)
 
         # z planes
         dzs = jnp.where(dz != 0, dz, 1)
@@ -361,7 +375,7 @@ class Kernel:
         t_epx = jnp.where(dz == 0, inf, t_epx)
         # lateral faces of the gap / window (SiPM box): |x| or |y - yc| = sipm_width / 2
         hw = self.hw
-        tlx = jnp.where(dx > 0, (hw - x) / jnp.where(dx != 0, dx, 1), jnp.where(dx < 0, (-hw - x) / jnp.where(dx != 0, dx, 1), inf))
+        tlx = jnp.where(dx > 0, (hw - rx) / jnp.where(dx != 0, dx, 1), jnp.where(dx < 0, (-hw - rx) / jnp.where(dx != 0, dx, 1), inf))
         tly = jnp.where(dy > 0, (hw - ry) / jnp.where(dy != 0, dy, 1), jnp.where(dy < 0, (-hw - ry) / jnp.where(dy != 0, dy, 1), inf))
         t_lat = jnp.minimum(tlx, tly)
         n_lat = jnp.where((tlx <= tly)[:, None], jnp.stack([jnp.sign(dx), 0 * dx, 0 * dx], -1),
@@ -380,7 +394,7 @@ class Kernel:
             return jnp.stack([(rx + t * dx) / R, (ry + t * dy) / R, 0 * t], -1)
 
         def ell_n(t, yc_):
-            X, Y = (x + t * dx) / (self.ax * self.ax), (y + t * dy - yc_) / (self.ay * self.ay)
+            X, Y = (rx + t * dx) / (self.ax * self.ax), (y + t * dy - yc_) / (self.ay * self.ay)
             return unit(jnp.stack([X, Y, 0 * X], -1))
 
         sc, ho, c2, c1, co, gp, ep = (reg == k for k in (SCINT, HOLE, CLAD2, CLAD1, CORE, GAP, EPOXY))
@@ -453,11 +467,24 @@ class Kernel:
                 "nreg": static(5, np.int32), "nsurf": static(6, np.int32), "nrm": nrm, "nfib": nfib.astype(jnp.int32),
                 "core_far": t_f1, "c1_far": t_f2, "bimp": bimp}
 
+    def polygon_exit(self, x, y, dx, dy, inf):
+        """Distance to the polygon boundary from inside and its outward normal [N, 3] (faces with n . d > 0)."""
+        t_out = jnp.full_like(x, inf)
+        n_out = jnp.zeros(x.shape + (3,), x.dtype)
+        for nx, ny, h in self.faces:
+            nd = nx * dx + ny * dy
+            tf = jnp.where(nd > 0, jnp.maximum((h - (nx * x + ny * y)) / jnp.where(nd > 0, nd, 1), 0), inf)
+            first = tf < t_out
+            nrm = jnp.stack([jnp.full_like(x, nx), jnp.full_like(x, ny), jnp.zeros_like(x)], -1)
+            n_out = jnp.where(first[:, None], nrm, n_out)
+            t_out = jnp.where(first, tf, t_out)
+        return t_out, n_out
+
     # --------------------------------------------------------------------------------------- helix shortcut
     def helix(self, p, d, pol, yc, R, s):
         """Move along a polygonal helix inside a circle of radius R (every hit a reflection) by path length s."""
         f = self.f
-        rx, ry = p[:, 0], p[:, 1] - yc
+        rx, ry = self.fx(p[:, 0]), p[:, 1] - yc
         dtx, dty, dz = d[:, 0], d[:, 1], d[:, 2]
         lt = jnp.sqrt(dtx * dtx + dty * dty)
         lts = jnp.where(lt > 0, lt, 1)
@@ -504,7 +531,7 @@ class Kernel:
         sgn = jnp.where(jodd, -1.0, 1.0).astype(f)
         npol = jnp.stack([jnp.where(before, ex, sgn * qx), jnp.where(before, ey, sgn * qy),
                           jnp.where(before, ez, sgn * ez)], -1)
-        npos = jnp.stack([nx, ny + yc, p[:, 2] + s * dz], -1)
+        npos = jnp.stack([nx + self.xf if self.xf else nx, ny + yc, p[:, 2] + s * dz], -1)
         nd = jnp.stack([ndx, ndy, dz], -1)
         return npos, nd, unit(npol)
 
@@ -552,22 +579,29 @@ class Kernel:
             z = lo["z"] + U[:, 5] * (hi["z"] - lo["z"])
             # stock: startPosition(minR, separation/2, minZ) + (r, 0, dz), i.e. x = minR + r (the radius is added to
             # the bin's lower edge), in the +y fiber; outer bins start outside the core, even in the hole air
-            x = lo["r"] + r
-            p = jnp.stack([x, jnp.full_like(r, self.s2), z], -1)
+            x = lo["r"] + r                                           # from the fiber axis
+            p = jnp.stack([x, jnp.full_like(r, self.s2), z], -1)      # single fiber: s2 = 0, the fiber at the origin
             t = jnp.zeros_like(r)
             r1, r2, r3 = self.r
             reg = jnp.where(x < r1, CORE, jnp.where(x < r2, CLAD1, jnp.where(x < r3, CLAD2, HOLE))).astype(jnp.int32)
-            fib = jnp.ones(lb.shape, jnp.int32)
+            if self.xf:
+                p = p.at[:, 0].add(self.xf)
+            fib = jnp.full(lb.shape, 0 if self.single else 1, jnp.int32)   # single fiber: scored on itself
             inside = jnp.ones(lb.shape, bool)
         return dict(p=p, d=mom, e=pol, E=E, t=t, reg=reg, fib=fib), inside, bad
 
     def inside_scint(self, x, y, z):
         hx, hy, rc = self.hx, self.hy, self.rc
-        ok = (jnp.abs(x) <= hx) & (jnp.abs(y) <= hy) & (jnp.abs(z) <= self.hl)
-        cx, cy = jnp.abs(x) - (hx - rc), jnp.abs(y) - (hy - rc)
-        ok &= ~((cx > 0) & (cy > 0) & (cx * cx + cy * cy > rc * rc))
-        for yc in (-self.s2, self.s2):
-            X, Y = x / self.ax, (y - yc) / self.ay
+        if self.faces is None:
+            ok = (jnp.abs(x) <= hx) & (jnp.abs(y) <= hy) & (jnp.abs(z) <= self.hl)
+            cx, cy = jnp.abs(x) - (hx - rc), jnp.abs(y) - (hy - rc)
+            ok &= ~((cx > 0) & (cy > 0) & (cx * cx + cy * cy > rc * rc))
+        else:
+            ok = jnp.abs(z) <= self.hl
+            for nx, ny, h in self.faces:
+                ok &= nx * x + ny * y <= h
+        for yc in ((0.0,) if self.single else (-self.s2, self.s2)):
+            X, Y = self.fx(x) / self.ax, (y - yc) / self.ay
             ok &= X * X + Y * Y >= 1
         return ok
 
@@ -638,7 +672,7 @@ class Kernel:
 
         def tir_at(R, tfar, n1, n2):
             tt = jnp.where(jnp.isfinite(tfar), tfar, 0)
-            hx_ = s["p"][:, 0] + tt * d[:, 0]
+            hx_ = self.fx(s["p"][:, 0]) + tt * d[:, 0]
             hy_ = s["p"][:, 1] - yc + tt * d[:, 1]
             c1 = jnp.abs(hx_ * d[:, 0] + hy_ * d[:, 1]) / R
             s1 = jnp.sqrt(jnp.maximum(1 - c1 * c1, 0))
