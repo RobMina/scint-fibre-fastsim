@@ -12,8 +12,9 @@
 ## `scintfibrefastsim.backends`
 
 - `Arrival` (pre-PDE optical arrival), `PhotosensorBackend`
-- `Mu2eSiPMBackend`, `SiPMConfigView` (full stand-in for stock `simulate`)
-- `bind_crvfastsim_sipm`, `bind_crvfastsim_sipm_synthetic`, `uniform_photon_map`
+- `Mu2eSiPMBackend` (over `sipm_pixel.simulate`), `bind_sipm_pixel`, `uniform_photon_map`; `SiPMConfigView` (now an alias of `SiPMConfig`), `bind_crvfastsim_sipm`, `bind_crvfastsim_sipm_synthetic`
+- `sipm_pixel`: `SiPMConfig`, `simulate`, `draw_pixels`, `neighbours`, `q_crosstalk`, `npix_of` (NumPy); `sipm_pixel_jax`: `simulate`, `device_sipm`, `run_device_sipm`, `device_buckets`, `long_buckets`, `dead_mask`, `photon_cdf` (JAX, `dtype=` float32 or float64)
+- `waveform`: `FrontEndConfig`, `resample_template`, `charge_clusters`, `synthesize` (NumPy); `waveform_jax`: `pack`, `gather_tw`, `synth_dense`, `synthesize`, `to_digis` (JAX, `dtype=`)
 - `NovaAPDBackend`, `APDParams`, `Readout`, `NOVA_APD`, `NOVA_ND_READOUT`; `nova_apd.expected`, `nova_apd.sample`, `nova_apd.pulse`, `nova_apd.pulse_slope`, `nova_apd.timing_crb` (Cramér–Rao bound on the hit time from the DCS samples), `nova_apd.time_resolution` (the sampler's hit-time model; `APDParams.time_kappa`, `time_floor` replace `time_res`), `nova_apd.saturate` and `nova_apd.expected_adc` (ADC ceiling: `APDParams.adc_max`, `adc_max_sigma`, `sat_recovery`), `nova_apd.coupled` and `nova_apd.group_others` (board crosstalk: `APDParams.crosstalk`, `groups=` on `expected` and `sample`)
 
 ## `scintfibrefastsim.geometry`
@@ -25,6 +26,7 @@
 
 - `CellOptics` (yield, Birks, two-exponential attenuation, fibre speed, decay), `NOVA_CELL_OPTICS`
 - `birks`, `attenuation`, `fibre_transport`, `light`; `CellTable`, `tabulate`, `lookup` (NumPy or JAX)
+- `arrivals`: `PhotonTable`, `SourceTable`, `substep_photons`, `find_bin`, `flat_bin`, `beta_of`, `cerenkov_per_mm`, `draw_counts`, `per_substep` (NumPy); `arrivals_jax`: `DeviceTable(L, dtype)`, `substep_photons`, `device_photons`, `kernel_a`, `kernel_b` (JAX)
 
 ## `scintfibrefastsim.validation`
 

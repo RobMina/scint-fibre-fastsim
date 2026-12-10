@@ -9,8 +9,8 @@ common photosensor interface, and parametric geometry. **Apache-2.0.**
 | Layer | Role |
 |---|---|
 | `scintfibrefastsim.core` | Strip geometry, bins, Geant4-matched optics, device transport, host driver |
-| `scintfibrefastsim.response` | Expected (deterministic, differentiable) cell response: quenching, fibre transport, tabulated transport |
-| `scintfibrefastsim.backends` | Photosensor contract (`PhotosensorBackend`) and the backends built on it |
+| `scintfibrefastsim.response` | Expected (deterministic, differentiable) cell response: quenching, fibre transport, tabulated transport; stochastic photon arrivals from tables (`arrivals`) |
+| `scintfibrefastsim.backends` | Photosensor contract (`PhotosensorBackend`) and the backends built on it; SiPM pixel model (`sipm_pixel`) and clocked front end (`waveform`) |
 | `scintfibrefastsim.geometry` | Parametric geometry families (strip, cell) |
 | `scintfibrefastsim.validation` | Toy self-check and Geant4 compare-plan hooks |
 
@@ -33,6 +33,9 @@ backends, geometry families and downstream users are described there.
 - Photosensor backends: see [docs/howto/backends.md](docs/howto/backends.md).
 - Expected cell response (`response`) and photosensor forms that run on NumPy or JAX: differentiable under
   JAX for fast detector simulations that fit or optimise through the response.
+- Stochastic event-level chain: photon arrivals from tables, pixelated SiPM (recovery, cross-talk, thermal noise),
+  clocked front end (single-PE template, noise, zero suppression, ADC). Each is a NumPy reference with a JAX twin
+  in float32 and float64 ([how-to](docs/howto/backends.md#stochastic-chain-arrivals-sipm-waveform)).
 - NOvA cell model against public NOvA data ([validation/nova_cell](validation/nova_cell/README.md)), with a
   Genesis/MLCommons-format benchmark ([benchmarks/nova_cell](benchmarks/nova_cell/README.md)).
   - Passes: the fibre curve and the 2.6 m Test Beam cell.

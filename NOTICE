@@ -12,7 +12,15 @@ simulation (Apache-2.0); material tables and Geant4 10.7 optical semantics are c
 in the module docstrings. Golden regression tests guard bit-compatibility of the
 transport outputs for fixed toy seeds.
 
-The photosensor backends (Mu2e SiPM, NOvA APD), geometry-family helpers, Geant4
+The stochastic response (scintfibrefastsim.response.arrivals and arrivals_jax,
+scintfibrefastsim.backends.sipm_pixel, sipm_pixel_jax, waveform and waveform_jax) was copied
+from crvfastsim.response.photons, photons_jax, sipm, sipm_jax and crvfastsim.reco.waveform,
+waveform_jax in RobMina/mu2e-fastsim, which re-exports it. Those are ports of the public
+Mu2e/Offline CRVResponse modules MakeCrvPhotons, CrvPhotonGenerator, MakeCrvSiPMCharges,
+CrvSiPMChargeGenerator, CrvWaveformsGenerator, MakeCrvWaveforms and MakeCrvDigis
+(Apache-2.0); the default SiPM and front-end parameters are the public Offline values.
+
+The NOvA APD backend, geometry-family helpers, Geant4
 validation hooks, Diátaxis docs and examples were written for this package.
 
 Cite CRVStandalone and Offline ports when publishing tables derived from this code.

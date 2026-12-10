@@ -3,7 +3,7 @@
 | Owns | Does not own |
 |---|---|
 | Strip/cell + WLS fibre optical MC → tables; toy geometries; G4 compare drivers | Offline / NOvASoft digi; Mu2e-internal v6 binaries; private full GDML worlds |
-| Common photosensor **interface** and SiPM bind helpers | Production SiPM pixel model source (lives in `crvfastsim.response` until extracted) |
+| Common photosensor **interface**; the stochastic chain: photon arrivals from tables (`response.arrivals`), SiPM pixel model (`backends.sipm_pixel`), clocked front end (`backends.waveform`), each a NumPy reference with a JAX twin | Experiment table readers (Mu2e v6 binaries), sector/module configuration, mirroring a table to a strip's other sensors, channel numbering, status masks, photon-map and template files |
 | Public NOvA TDR cell caricature (`geometry.Cell`, `nova_cell_tdr`) and its expected optics (`response`) | Private NOvA GDML |
 
 `mu2e-fastsim` re-exports `crvfastsim.lookupgen.core` from this package
@@ -16,12 +16,12 @@ shared. Experiment adapters keep offline table formats and Mu2e-tuned optical mo
 scint-fibre-fastsim
   core → tables / toy geometries / G4 compare hooks
         │
-mu2e-fastsim (SiPM; re-exports core)    nova-fastsim (APD; optional pin)
+mu2e-fastsim (re-exports core, arrivals, SiPM, waveform)    nova-fastsim (APD; optional pin)
 ```
 
 | Backend | Status |
 |---|---|
-| Mu2e SiPM (`Mu2eSiPMBackend`) | bind by injecting `simulate` + full config, or `bind_crvfastsim_sipm_synthetic()` ([how-to](../howto/backends.md)) |
+| Mu2e SiPM (`Mu2eSiPMBackend`) | runs `sipm_pixel.simulate` with a photon map (`bind_sipm_pixel()`); an injected `simulate` still works ([how-to](../howto/backends.md)) |
 | NOvA APD (`NovaAPDBackend`, `nova_apd.expected` / `sample`) | APD + front end (QE, excess noise, CR-RC shaping, DCS threshold): expected form (differentiable), JAX sampler, and `detect` over arrivals; public-scale defaults |
 
 The Geant4 reference used for the optical core is the public
