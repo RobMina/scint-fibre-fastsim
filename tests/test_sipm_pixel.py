@@ -117,7 +117,7 @@ def test_float32_and_float64_agree_statistically():
          for d in DTYPES}
     n = len(r["float64"]["pe"])
     assert abs(len(r["float32"]["pe"]) / n - 1) < 4 / np.sqrt(n)
-    assert abs(r["float32"]["pe"].sum() / r["float64"]["pe"].sum() - 1) < 0.01
+    assert abs(r["float32"]["pe"].sum() / r["float64"]["pe"].sum() - 1) < 4 / np.sqrt(n)   # other draws, same law
 
 
 def test_jax_twin_refuses_what_it_does_not_cover():

@@ -117,7 +117,8 @@ def test_device_photons_fused_and_split_agree(dtype):
     assert not bool(fused["overflow"]) and not bool(split["overflow"])
     for k in ("step", "chan", "valid"):                              # same keys: the same photons
         assert np.array_equal(np.asarray(fused[k]), np.asarray(split[k])), k
-    assert np.allclose(np.asarray(fused["time"]), np.asarray(split["time"]), rtol=1e-6)
+    v = np.asarray(fused["valid"])                                    # the padded tail holds no arrivals
+    assert np.allclose(np.asarray(fused["time"])[v], np.asarray(split["time"])[v], rtol=1e-6)
     v = np.asarray(fused["valid"])
     _, _, t_ref = AJ.substep_photons(dt, rows, jax.random.PRNGKey(6))
     assert abs(v.sum() / len(t_ref) - 1) < 5 / np.sqrt(len(t_ref))   # other keys: the same law
