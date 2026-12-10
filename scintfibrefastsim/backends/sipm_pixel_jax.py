@@ -296,17 +296,20 @@ def validate(cfg):
 
 
 def simulate(chan, time, photon, pmap, cfg, rng, key, t_end=1e5, max_photons=1 << 23,
-             *, t_start=0.0, thermal_chans=None, dtype=F64, host_fallback=None):
+             *, t_start=0.0, thermal_chans=None, dtype=F64, host_fallback=None, run=None):
     """JAX equivalent of sipm_pixel.simulate, with opt-in thermal noise and no traps.
 
     thermal_chans must list every eligible channel label once, including labels without photons. Thermal attempts are
     generated on the host and share device recovery/cross-talk with optical hits. Returns the same dict (host arrays,
     float64); dark hits and their descendants have photon id -1. Chunks that overflow are redone with
     ``host_fallback`` (default ``sipm_pixel.simulate``, the same signature) and the same rng, only when thermal_rate
-    is zero.
+    is zero. run: the device call per chunk, ``run(args, cfg)`` or ``run(args, cfg, pixel_override=...)`` (default
+    ``run_device_sipm`` in ``dtype``; a caller's own run applies its dtype itself).
     """
     dtype = check_dtype(dtype)
     fallback = host_fallback or SP.simulate
+    if run is None:
+        run = partial(run_device_sipm, dtype=dtype)
     validate(cfg)
     if not (np.isfinite(t_start) and np.isfinite(t_end) and 0 <= t_start <= t_end):
         raise ValueError("sipm_pixel_jax: require finite 0 <= t_start <= t_end")
@@ -362,10 +365,10 @@ def simulate(chan, time, photon, pmap, cfg, rng, key, t_end=1e5, max_photons=1 <
                 jnp.arange(NB) < n, sub, cum, pmap.shape[1], dead_d, q_ct, cfg.overvoltage,
                 cfg.time_constant, cfg.p1, cfg.p2, cfg.capacitance, NB, *Ms, Ntot)
         if pixels is None:
-            r = run_device_sipm(args, cfg, dtype=dtype)
+            r = run(args, cfg)
         else:
             override = jnp.asarray(np.pad(pixels[a:b], (0, NB - n), constant_values=-1))
-            r = run_device_sipm(args, cfg, pixel_override=override, dtype=dtype)
+            r = run(args, cfg, pixel_override=override)
         if bool(r["overflow"]):
             if pixels is not None:
                 raise RuntimeError("sipm_pixel_jax: thermal device overflow; host fallback cannot preserve dark pixels")
