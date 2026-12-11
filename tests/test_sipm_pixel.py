@@ -183,3 +183,27 @@ def test_backend_runs_the_pixel_model():
     out = bind_sipm_pixel().detect([Arrival(time_ns=10.0 + i, channel=i % 3, energy_eV=2.5) for i in range(300)],
                                    seed=2)
     assert out["backend"] == "mu2e_sipm" and 100 < out["n_pe"] < 300
+
+
+def test_run_device_sipm_device_hook_and_retry():
+    """A caller's own kernel (dtype already bound) gets the same call twice on a stream overflow, the retry
+    with measured buckets, the pixel override passed through, and only the pixel_id keyword it needs."""
+    pytest.importorskip("jax")
+    from scintfibrefastsim.backends import sipm_pixel_jax as SJ
+    seen = []
+    override = object()
+
+    def device(*args, pixel_override=None, **kw):
+        seen.append((args, pixel_override, kw))
+        return {"stream_overflow": len(seen) == 1, "n_long_streams": 2, "max_long_stream": 65}
+
+    SJ.run_device_sipm(("a",), SP.SiPMConfig(pixel_id="truncate"), pixel_override=override, device=device)
+    assert [s[2] for s in seen] == [{"truncate": True}, {"truncate": True}]
+    assert all(s[1] is override for s in seen)
+    assert seen[0][0][:4] == ("a", SJ.STREAM_L, SJ.LONG_SL, SJ.LONG_LL)
+    assert seen[1][0][0] == "a" and seen[1][0][1] == SJ.STREAM_L
+    seen.clear()
+    SJ.run_device_sipm(("a",), SP.SiPMConfig(), device=device)
+    assert [s[2] for s in seen] == [{}, {}]
+    with pytest.raises(ValueError, match="pixel_id"):
+        SJ.run_device_sipm(("a",), SP.SiPMConfig(pixel_id="round"), device=device)

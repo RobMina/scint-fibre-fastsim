@@ -221,21 +221,22 @@ def truncate_of(cfg):
     return pid == "truncate"
 
 
-def run_device_sipm(args, cfg, *, pixel_override=None, draws="offset", dtype=F64, tables=None):
+def run_device_sipm(args, cfg, *, pixel_override=None, draws="offset", dtype=F64, tables=None, device=None):
     """device_sipm with the default long table, retried once with measured buckets on a stream overflow.
-    tables: (L, SL, LL) first-attempt stream tables (default STREAM_L, LONG_SL, LONG_LL, read at call time)."""
+    tables: (L, SL, LL) first-attempt stream tables (default STREAM_L, LONG_SL, LONG_LL, read at call time).
+    device: the kernel to call (default device_sipm with this dtype); a caller's own wrapper binds its dtype
+    and receives only (*args, L, SL, LL, nx, ny, pixel_override=..., [truncate=, draws=])."""
     kw = {"truncate": True} if truncate_of(cfg) else {}    # lrint: the same call (and compile-cache key) as before
     if draws != "offset":
         kw["draws"] = draws
-    dtype = check_dtype(dtype)
+    if device is None:
+        device = partial(device_sipm, dtype=check_dtype(dtype))
     L, SL, LL = tables or (STREAM_L, LONG_SL, LONG_LL)
-    r = device_sipm(*args, L, SL, LL, cfg.n_pixels_x, cfg.n_pixels_y,
-                    pixel_override=pixel_override, dtype=dtype, **kw)
+    r = device(*args, L, SL, LL, cfg.n_pixels_x, cfg.n_pixels_y, pixel_override=pixel_override, **kw)
     if bool(r["stream_overflow"]):
         b = long_buckets(r, SL, LL)
         if b is not None:
-            r = device_sipm(*args, L, *b, cfg.n_pixels_x, cfg.n_pixels_y,
-                            pixel_override=pixel_override, dtype=dtype, **kw)
+            r = device(*args, L, *b, cfg.n_pixels_x, cfg.n_pixels_y, pixel_override=pixel_override, **kw)
     return r
 
 
