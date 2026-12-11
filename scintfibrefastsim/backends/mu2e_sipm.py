@@ -1,8 +1,7 @@
-"""Mu2e CRV SiPM backend — bind path to ``crvfastsim.response.sipm``.
+"""Mu2e CRV SiPM backend over the pixel model of ``sipm_pixel`` (moved here from ``crvfastsim.response.sipm``).
 
-Full pixel model stays in mu2e-fastsim until a later extract moves it. This module
-accepts an injected ``simulate`` callable with that API so the public package
-never imports Mu2e-internal code by default.
+By default ``detect`` runs ``sipm_pixel.simulate`` with a photon map you pass; an injected ``simulate`` with the same
+signature (for example a mu2e-fastsim build of it) still works.
 
 Core fibre-end ``Arrival`` values are *optical* arrivals (after transport, before
 photosensor PDE). ``detect`` does not apply a separate ``pde_peak`` scale: the
@@ -12,55 +11,28 @@ injected ``simulate`` (stock MakeCrvSiPMCharges) already draws per-pixel firing.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from typing import Any, Callable
 
 import numpy as np
 
+from . import sipm_pixel
 from .base import Arrival
+from .sipm_pixel import SiPMConfig
 
-# Signature compatible with crvfastsim.response.sipm.simulate
+# Signature of sipm_pixel.simulate
 SimulateFn = Callable[..., dict]
 
-
-@dataclass
-class SiPMConfigView:
-    """Stand-in with every field ``crvfastsim.response.sipm.simulate`` reads.
-
-    Defaults match ``sipm.SiPMConfig``. Prefer passing a real ``SiPMConfig`` when
-    binding from mu2e-fastsim.
-    """
-
-    n_pixels_x: int = 40
-    n_pixels_y: int = 40
-    overvoltage: float = 3.0
-    time_constant: float = 13.3
-    capacitance: float = 8.84e-14
-    p1: float = 0.607
-    p2: float = 2.7
-    cross_talk: float = 0.04
-    thermal_rate: float = 0.0
-    trap0_prob: float = 0.0
-    trap1_prob: float = 0.0
-    trap0_lifetime: float = 5.0
-    trap1_lifetime: float = 50.0
-    inactive: tuple = field(
-        default_factory=lambda: tuple((x, y) for x in range(18, 22) for y in range(18, 22))
-    )
-    pixel_id: str = "lrint"
-
-    def p_fire(self, v):
-        return self.p1 * (1.0 - np.exp(-np.asarray(v, float) / self.p2))
+# Former stand-in for crvfastsim's SiPMConfig: now the pixel model's own configuration.
+SiPMConfigView = SiPMConfig
 
 
 class Mu2eSiPMBackend:
     """SiPM pixel response for Mu2e CRV.
 
-    Construct with ``simulate`` / ``photon_map`` from ``crvfastsim.response.sipm``
-    (see ``bind_crvfastsim_sipm``), or call ``detect`` only after binding.
+    Construct with a ``photon_map`` (``[nx, ny]`` weights; ``uniform_photon_map()`` for a flat one) to run
+    ``sipm_pixel.simulate``, or inject another ``simulate`` with that signature.
 
-    When ``simulate`` is injected, ``config`` must be a full config (or omit it to
-    use ``SiPMConfigView``, which supplies every attribute stock ``simulate`` reads).
+    ``config`` must be a full config (default ``SiPMConfig()``).
     """
 
     name = "mu2e_sipm"
@@ -74,21 +46,15 @@ class Mu2eSiPMBackend:
         config: Any = None,
         t_end: float = 1e5,
     ):
-        self._simulate = simulate
+        injected = simulate is not None
+        self._simulate = simulate if injected else sipm_pixel.simulate
         self._photon_map = photon_map
-        if config is None:
-            if simulate is not None:
-                config = SiPMConfigView()
-            else:
-                config = SiPMConfigView()
-        self._config = config
+        self._config = SiPMConfig() if config is None else config
         self.t_end = float(t_end)
         self._require_simulate_config_fields()
 
     def _require_simulate_config_fields(self) -> None:
-        """Fail closed if an injected simulate would see a truncated config."""
-        if self._simulate is None:
-            return
+        """Fail closed if simulate would see a truncated config."""
         required = (
             "inactive", "trap0_prob", "trap1_prob", "trap0_lifetime", "trap1_lifetime",
             "overvoltage", "time_constant", "capacitance", "cross_talk", "thermal_rate",
@@ -97,7 +63,7 @@ class Mu2eSiPMBackend:
         missing = [k for k in required if not hasattr(self._config, k)]
         if missing:
             raise TypeError(
-                "SiPM config is missing fields required by crvfastsim.response.sipm.simulate: "
+                "SiPM config is missing fields required by sipm_pixel.simulate: "
                 + ", ".join(missing)
             )
 
@@ -108,9 +74,8 @@ class Mu2eSiPMBackend:
     def detect(self, arrivals: list[Arrival], *, seed: int = 1) -> dict:
         if not self.bound:
             raise NotImplementedError(
-                "Mu2e SiPM backend is unbound: pass simulate= and photon_map= from "
-                "crvfastsim.response.sipm, or call bind_crvfastsim_sipm() / "
-                "bind_crvfastsim_sipm_synthetic()"
+                "Mu2e SiPM backend is unbound: pass photon_map= (e.g. uniform_photon_map()), "
+                "or call bind_sipm_pixel() / bind_crvfastsim_sipm()"
             )
         if not arrivals:
             return {"n_pe": 0.0, "backend": self.name, "n_charges": 0}
@@ -132,6 +97,12 @@ class Mu2eSiPMBackend:
             "pe": pe,
             "charge": out["charge"],
         }
+
+
+def bind_sipm_pixel(photon_map=None, config=None, **kwargs: Any) -> Mu2eSiPMBackend:
+    """The backend over this package's pixel model; ``photon_map`` defaults to ``uniform_photon_map()``."""
+    pmap = uniform_photon_map() if photon_map is None else photon_map
+    return Mu2eSiPMBackend(photon_map=pmap, config=config, **kwargs)
 
 
 def bind_crvfastsim_sipm(

@@ -8,22 +8,37 @@
 
 ## Mu2e SiPM
 
-Core `Arrival` values are optical (pre-PDE). Stock `sipm.simulate` draws pixel
+Core `Arrival` values are optical (pre-PDE). `sipm_pixel.simulate` draws pixel
 firing itself; do not apply a separate PDE scale in `detect`.
 
 ```python
-from scintfibrefastsim.backends import Mu2eSiPMBackend, bind_crvfastsim_sipm_synthetic
+from scintfibrefastsim.backends import SiPMConfig, bind_sipm_pixel
 
-# Public smoke (no CRVFS_LOOKUP_DIR): real simulate + uniform map
-backend = bind_crvfastsim_sipm_synthetic()
-
-# Or inject explicitly — config must expose every field simulate reads
-# (SiPMConfigView defaults do; truncated configs raise TypeError):
-# from crvfastsim.response import sipm
-# backend = Mu2eSiPMBackend(
-#     simulate=sipm.simulate, photon_map=pmap, config=sipm.SiPMConfig(),
-# )
+backend = bind_sipm_pixel()                                  # flat photon map, default SiPMConfig
+backend = bind_sipm_pixel(photon_map=pmap, config=SiPMConfig(cross_talk=0.05, pixel_id="truncate"))
 ```
+
+## Stochastic chain: arrivals, SiPM, waveform
+
+Event-level fast simulation draws photons from a table, then the SiPM and the front end. Each step is a NumPy
+reference with a JAX twin that takes `dtype` (float32 or float64; host times, charges and PE counts are float64, waveform voltages stay in `dtype`):
+
+```python
+import jax, numpy as np
+from scintfibrefastsim.response import arrivals, arrivals_jax
+from scintfibrefastsim.backends import sipm_pixel, sipm_pixel_jax, waveform, waveform_jax
+
+step, chan, t = arrivals_jax.substep_photons(arrivals_jax.DeviceTable(table, "float32"), rows, jax.random.PRNGKey(0))
+q = sipm_pixel_jax.simulate(chan, t, step, pmap, sipm_pixel.SiPMConfig(), np.random.default_rng(0),
+                            jax.random.PRNGKey(1), dtype="float32")
+digis = waveform_jax.synthesize(q["chan"], q["time"], q["charge"], tdc0, waveform.FrontEndConfig(), template,
+                                period=12.5, rng_key=jax.random.PRNGKey(2), dtype="float32")
+```
+
+`table` is any object with the fields `arrivals` lists (`arrivals.PhotonTable` is a minimal container); `rows` are
+the per-(deposit, sensor) segments with their photon numbers (`arrivals` module docstring). Table formats, mirroring
+to a strip's sensors, channel numbering and status masks stay in the experiment package. The twins refuse what they
+do not cover: SiPM trap afterpulses, and tables with a nonzero fibre decay time.
 
 ## NOvA APD + front end
 
