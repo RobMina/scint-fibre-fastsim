@@ -312,6 +312,7 @@ def simulate(chan, time, photon, pmap, cfg, rng, key, t_end=1e5, max_photons=1 <
     if run is None:
         run = partial(run_device_sipm, dtype=dtype)
     validate(cfg)
+    SP.check_map(pmap, cfg)
     if not (np.isfinite(t_start) and np.isfinite(t_end) and 0 <= t_start <= t_end):
         raise ValueError("sipm_pixel_jax: require finite 0 <= t_start <= t_end")
     npix = SP.npix_of(cfg)

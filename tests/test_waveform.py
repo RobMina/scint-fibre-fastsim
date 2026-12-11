@@ -90,9 +90,9 @@ def test_noise_is_keyed_and_bounded(dtype):
     a = WJ.synthesize(chan, t, q, tdc0, cfg, tmpl, period=PERIOD, rng_key=jax.random.PRNGKey(1), dtype=dtype)
     b = WJ.synthesize(chan, t, q, tdc0, cfg, tmpl, period=PERIOD, rng_key=jax.random.PRNGKey(1), dtype=dtype)
     assert np.array_equal(a["volt"], b["volt"])
-    if len(a["volt"]) == len(quiet["volt"]) and np.array_equal(a["start"], quiet["start"]):
-        d = a["volt"] - quiet["volt"]
-        assert 0.5 * cfg.noise < d.std() < 2 * cfg.noise
+    assert len(a["volt"]) == len(quiet["volt"]) and np.array_equal(a["start"], quiet["start"])
+    d = a["volt"] - quiet["volt"]
+    assert 0.5 * cfg.noise < d.std() < 2 * cfg.noise
 
 
 def test_gather_tw_reproduces_pack():

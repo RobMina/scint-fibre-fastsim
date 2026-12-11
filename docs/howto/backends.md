@@ -21,7 +21,7 @@ backend = bind_sipm_pixel(photon_map=pmap, config=SiPMConfig(cross_talk=0.05, pi
 ## Stochastic chain: arrivals, SiPM, waveform
 
 Event-level fast simulation draws photons from a table, then the SiPM and the front end. Each step is a NumPy
-reference with a JAX twin that takes `dtype` (float32 or float64; host results are float64):
+reference with a JAX twin that takes `dtype` (float32 or float64; host times, charges and PE counts are float64, waveform voltages stay in `dtype`):
 
 ```python
 import jax, numpy as np

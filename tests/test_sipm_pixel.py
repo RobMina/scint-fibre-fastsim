@@ -86,7 +86,7 @@ def test_jax_twin_matches_numpy_statistically(dtype):
     assert abs(n_dev / n_ref - 1) < 4 / np.sqrt(3 * n_ref)
     pe_ref = np.mean([r["pe"].sum() for r in ref])
     pe_dev = np.mean([r["pe"].sum() for r in dev])
-    assert abs(pe_dev / pe_ref - 1) < 0.01
+    assert abs(pe_dev / pe_ref - 1) < 5 * np.sqrt(2 / (3 * n_ref))     # two independent 3-run means
     assert np.all(np.diff(dev[0]["chan"]) >= 0)
 
 
@@ -201,9 +201,18 @@ def test_run_device_sipm_device_hook_and_retry():
     assert [s[2] for s in seen] == [{"truncate": True}, {"truncate": True}]
     assert all(s[1] is override for s in seen)
     assert seen[0][0][:4] == ("a", SJ.STREAM_L, SJ.LONG_SL, SJ.LONG_LL)
-    assert seen[1][0][0] == "a" and seen[1][0][1] == SJ.STREAM_L
+    assert seen[1][0][:4] == ("a", SJ.STREAM_L, SJ.bucket(2, SJ.LONG_SL), SJ.bucket(65, SJ.LONG_LL))
     seen.clear()
     SJ.run_device_sipm(("a",), SP.SiPMConfig(), device=device)
     assert [s[2] for s in seen] == [{}, {}]
     with pytest.raises(ValueError, match="pixel_id"):
         SJ.run_device_sipm(("a",), SP.SiPMConfig(pixel_id="round"), device=device)
+
+
+def test_photon_map_wider_than_the_pixel_grid_is_refused():
+    cfg = SP.SiPMConfig(n_pixels_x=20, n_pixels_y=20)
+    with pytest.raises(ValueError, match="photon map"):
+        SP.simulate(np.zeros(3, np.int64), np.zeros(3), np.arange(3), np.ones((40, 40)), cfg, np.random.default_rng(1))
+    SP.check_map(np.ones((20, 20)), cfg)
+    with pytest.raises(ValueError, match="photon map"):
+        SP.check_map(np.ones(40), SP.SiPMConfig())

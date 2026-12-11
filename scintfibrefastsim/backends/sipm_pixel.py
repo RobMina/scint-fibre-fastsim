@@ -69,6 +69,15 @@ def q_crosstalk(cfg):
     return (1.0 - (1.0 - cfg.cross_talk) ** 0.25) / cfg.p_fire(cfg.overvoltage)
 
 
+def check_map(pmap, cfg):
+    """Refuse a photon map with more bins than pixels: map bin i is pixel i (or i + 1), so a wider map would alias
+    pixels on the npix_of(cfg) grid."""
+    shape = np.shape(pmap)
+    if len(shape) != 2 or shape[0] > cfg.n_pixels_x or shape[1] > cfg.n_pixels_y:
+        raise ValueError(f"SiPM photon map shape {shape} must be 2-D and at most "
+                         f"({cfg.n_pixels_x}, {cfg.n_pixels_y}) pixels")
+
+
 def draw_pixels(pmap, n, rng, pixel_id="lrint"):
     """GetRandom2: a bin by content and a uniform point in it; then the pixel id of the point. "lrint" rounds it to the
     nearest integer (bin i -> pixel i or i + 1), "truncate" keeps the bin (pixel i). Both draw the same numbers."""
@@ -110,6 +119,7 @@ def simulate(chan, time, photon, pmap, cfg, rng, t_end=1e5, t_start=0.0, thermal
         time = np.r_[time, t_start + (t_end - t_start) * rng.random(len(tc))]
         photon = np.r_[photon, np.full(len(tc), -1)]
         dark = np.r_[dark, np.ones(len(tc), bool)]
+    check_map(pmap, cfg)
     px, py = draw_pixels(pmap, len(chan), rng, cfg.pixel_id)
     if dark.any():
         px[dark] = rng.integers(0, cfg.n_pixels_x, dark.sum())

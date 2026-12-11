@@ -98,9 +98,9 @@ def test_jax_twin_matches_numpy_statistically(dtype):
     assert dt.prob.dtype == np.dtype(dtype) and dt.edges["z"].dtype == np.dtype(dtype)
     s2, c2, t2 = AJ.substep_photons(dt, rows, jax.random.PRNGKey(1))
     assert t2.dtype == np.float64 and np.array_equal(c2, rows["chan"][s2])
-    assert abs(len(t2) / len(t1) - 1) < 4 / np.sqrt(len(t1))
+    assert abs(len(t2) / len(t1) - 1) < 5 * np.sqrt(2 / len(t1))          # two independent counts
     d1, d2 = t1 - rows["t0"][s1], t2 - rows["t0"][s2]
-    assert abs(d1.mean() - d2.mean()) < 0.1
+    assert abs(d1.mean() - d2.mean()) < 5 * np.sqrt(d1.var() / len(d1) + d2.var() / len(d2))
     s3, _, t3 = AJ.substep_photons(dt, rows, jax.random.PRNGKey(1))
     assert np.array_equal(t2, t3)                                     # same key -> bit-identical
 
@@ -118,8 +118,8 @@ def test_device_photons_fused_and_split_agree(dtype):
     for k in ("step", "chan", "valid"):                              # same keys: the same photons
         assert np.array_equal(np.asarray(fused[k]), np.asarray(split[k])), k
     v = np.asarray(fused["valid"])                                    # the padded tail holds no arrivals
-    assert np.allclose(np.asarray(fused["time"])[v], np.asarray(split["time"])[v], rtol=1e-6)
-    v = np.asarray(fused["valid"])
+    tf, ts = np.asarray(fused["time"])[v], np.asarray(split["time"])[v]
+    assert np.array_equal(tf, ts) if dtype == "float64" else np.allclose(tf, ts, rtol=1e-6)
     _, _, t_ref = AJ.substep_photons(dt, rows, jax.random.PRNGKey(6))
     assert abs(v.sum() / len(t_ref) - 1) < 5 / np.sqrt(len(t_ref))   # other keys: the same law
 
@@ -131,7 +131,7 @@ def test_float32_and_float64_agree_statistically():
     L, rows = _table(rng), _rows(rng)
     out = {d: AJ.substep_photons(AJ.DeviceTable(L, d), rows, jax.random.PRNGKey(3)) for d in DTYPES}
     n64, n32 = len(out["float64"][2]), len(out["float32"][2])
-    assert abs(n32 / n64 - 1) < 4 / np.sqrt(n64)
+    assert abs(n32 / n64 - 1) < 5 * np.sqrt(2 / n64)
 
 
 def test_device_table_refuses_fibre_decay():

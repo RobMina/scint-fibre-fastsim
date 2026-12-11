@@ -82,6 +82,7 @@ def synth_dense(T, W, n, t_start, keep, tmpl, key, L, zs, precision, noise, min_
     Default mode uses an ungated scan. Opt-in stock_scan gates candidate starts inclusively before advancing
     by zs samples. window_start/window_end are scalar times (None = unbounded), used only in stock_scan mode;
     accepted digi tails are not cropped at window_end."""
+    period = float(period)                                   # a weak scalar, whatever the caller's type
     T, W, t_start, tmpl, precision, noise, min_voltage, adc_conv, window_start, window_end = (
         as_float(a, dtype) for a in (T, W, t_start, tmpl, precision, noise, min_voltage, adc_conv, window_start,
                                      window_end))
