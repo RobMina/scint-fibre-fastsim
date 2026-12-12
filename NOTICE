@@ -12,6 +12,10 @@ simulation (Apache-2.0); material tables and Geant4 10.7 optical semantics are c
 in the module docstrings. Golden regression tests guard bit-compatibility of the
 transport outputs for fixed toy seeds.
 
+The expected-PE optics model (scintfibrefastsim.response.optics) was copied from
+crvfastsim.design.optics in RobMina/mu2e-fastsim, which takes it from here with the Mu2e
+constants as arguments.
+
 The stochastic response (scintfibrefastsim.response.arrivals and arrivals_jax,
 scintfibrefastsim.backends.sipm_pixel, sipm_pixel_jax, waveform and waveform_jax) was copied
 from crvfastsim.response.photons, photons_jax, sipm, sipm_jax and crvfastsim.reco.waveform,
