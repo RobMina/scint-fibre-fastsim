@@ -76,7 +76,7 @@ class TableModel:
     reflector: int
     fold_x: bool = True    # the table holds |x|; False: signed x (triangular strips)
     fold_y: bool = False   # the table holds |y| (triangular strips: one fibre on the symmetry axis)
-    inv_v: float = 1.0 / 170.0   # inverse signal speed along the strip [ns/mm]
+    inv_v: float = 1.0 / 170.0   # inverse signal speed along the strip [ns/mm] (default: a typical WLS-fibre value)
     dstat: dict = None     # DELAY_STATS -> [nx, ny, nz] float64 (delay_stats)
 
     def perimeter(self):
@@ -179,7 +179,7 @@ def capture_factor(t, w, d, d_ref, tab, cfg, coating):
     ``coating`` = (along the thickness, along the width) [mm] per side."""
     core_t, core_w = t / 2 - coating[0], w / 2 - coating[1]
     if core_t <= 0 or core_w <= 0:
-        raise ValueError("counter thinner than its coating")
+        raise ValueError("strip thinner than its coating")
     geo = (tab.perimeter() / (4.0 * (core_t + core_w))) ** cfg.alpha_g
     return (d / d_ref) ** cfg.alpha_d * geo
 
@@ -306,11 +306,11 @@ def check_native_table(table, halflen, triangle, max_coating=1.0, coating_tol=0.
     mm). Returns the coating along the thickness [mm]."""
     if triangle != (not table.fold_x and table.fold_y):
         raise ValueError(f"table {table.name}: frame does not match a {'triangular' if triangle else 'rectangular'} "
-                         "counter (native tables are made for the counter's own profile)")
+                         "strip (native tables are made for the strip's own profile)")
     c = halflen[0] - table.half[0]
     if not 0.0 <= c < max_coating or abs((halflen[1] - table.half[1]) - c) > coating_tol:
         raise ValueError(f"table {table.name}: cross-section {2 * (table.half[0] + c):.2f} x "
-                         f"{2 * (table.half[1] + c):.2f} mm is not the counter's {2 * halflen[0]:.2f} x "
+                         f"{2 * (table.half[1] + c):.2f} mm is not the strip's {2 * halflen[0]:.2f} x "
                          f"{2 * halflen[1]:.2f} mm")
     return c
 

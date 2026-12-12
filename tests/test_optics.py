@@ -131,3 +131,41 @@ def test_light_yield_profile(dtype):
                                  **KW)
     assert prof.shape == (7,) and prof.dtype == dtype
     np.testing.assert_allclose(prof, FULL, rtol=_rt(dtype))      # the better end is always inside the table's length
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_scaled_cross_section(dtype):
+    # strip core 24 x 60 mm (one coating more: 24.52 x 60.50) read from the 19.28 x 50.84 mm table: y maps by 25.42 / 30,
+    # x by 9.64 / 12; a y-dependent table tells the two axes apart (the chord at y = 10 reads bins 2 and 1)
+    t = _table()
+    t.prob[:] = np.array([0.01, 0.02, 0.05, 0.01])[None, :, None]
+    hl = np.tile([12.26, 30.25, 1500.0], (2, 1))
+    a = np.tile([-12.26, 10.0, 0.0], (2, 1))
+    b = np.tile([12.26, 10.0, 0.0], (2, 1))
+    p = np.full(2, 1000.0)
+    cap = 4.0 * (HALF[0] + HALF[1]) / (4.0 * (12.0 + 30.0))           # P_table / P_core
+    for ag in (1.0, 2.0):
+        pe = O.expected_pe(a, b, hl, p, t, 10.0, 1.4, 1.4, (0, 1), O.OpticsConfig(alpha_g=ag), dtype, **KW)
+        np.testing.assert_allclose(pe, 10.0 * 0.2 * 24.52 * 0.5 * (0.05 + 0.02) * cap ** ag, rtol=_rt(dtype))
+    np.testing.assert_allclose(O.capture_factor(24.52, 60.5, 1.4, 1.4, t, O.OpticsConfig(), KW["coating"]), cap)
+
+
+def test_delay_beyond_the_table():
+    shape = (2, 4, 6)
+    dstat = {"mean": np.full(shape, 7.0), "m2": np.full(shape, 53.0), "q10": np.full(shape, 6.0),
+             "q50": np.full(shape, 7.0)}
+    t = _table(dstat, half_length=1000.0)
+    x, y, d = np.zeros(2), np.ones(2), np.array([500.0, 2700.0])
+    s = t.bins(x, y, d)[2] * t.inv_v                                   # extra propagation [ns]
+    assert s[0] == 0.0 and s[1] > 0.0
+    np.testing.assert_allclose(t.delay_at(x, y, d, "mean"), 7.0 + s)
+    np.testing.assert_allclose(t.delay_at(x, y, d, "q10"), 6.0 + s)
+    np.testing.assert_allclose(t.delay_at(x, y, d, "m2"), 53.0 + 2 * 7.0 * s + s * s)
+
+
+def test_native_coating_gives_no_light():
+    a, b, hl, p = _chord()
+    a[:, 1] = b[:, 1] = 25.5                                           # in the 0.25 mm coating along the width
+    pe = O.expected_pe_native(a, b, hl, p, _table(), 10.0, 1.4, (0, 1), np.zeros(3, int), O.OpticsConfig(),
+                              np.float64, dedx=KW["dedx"], pe_per_arrival=0.5, d_table=1.4)
+    assert (pe == 0).all()
