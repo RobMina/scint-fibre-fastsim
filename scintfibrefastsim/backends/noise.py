@@ -32,8 +32,9 @@ def partner_flag(ev, chan, time, window=PARTNER_NS, nchan_per_bar=4, group=None,
     _, ei = np.unique(ev, return_inverse=True)
     bar = chan // nchan_per_bar
     g = bar if group is None else group[bar]
-    span = int(g.max()) + 1 if len(g) else 1
-    key = ei.astype(np.int64) * span + g        # (event, group) in lexicographic order
+    gmin = int(g.min()) if len(g) else 0
+    span = int(g.max()) - gmin + 1 if len(g) else 1
+    key = ei.astype(np.int64) * span + (g - gmin)   # (event, group) in lexicographic order, any integer groups
     cval = chan if other is None else other[bar]
     o = np.lexsort((time, key))
     ks, ts, cs = key[o], time[o], cval[o]

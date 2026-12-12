@@ -58,3 +58,60 @@ def test_subtract_rate_and_plain_poisson():
     m = N.NoiseModel.fit(P, 2000, 2304)
     s = m.sample(2000, rng, N.NoiseConfig(rate_scale=2.0, overdispersed=False))
     assert abs(len(s["ev"]) / 2000 - 3.0) < 0.2
+
+
+def _old_key_flag(ev, chan, time, window, nchan_per_bar, group=None, other=None):
+    """partner_flag with the (event, group) key of the original Mu2e module, ev_index * 100000 + group."""
+    _, ei = np.unique(ev, return_inverse=True)
+    bar = chan // nchan_per_bar
+    g = bar if group is None else group[bar]
+    key = ei * 100000 + g
+    cval = chan if other is None else other[bar]
+    o = np.lexsort((time, key))
+    ks, ts, cs = key[o], time[o], cval[o]
+    out = np.zeros(len(time), bool)
+    for d in range(1, len(o)):
+        lo = np.arange(len(o) - d)
+        same = (ks[lo + d] == ks[lo]) & (ts[lo + d] - ts[lo] <= window)
+        if not same.any():
+            break
+        m = same & (cs[lo + d] != cs[lo])
+        out[o[lo[m]]] = True
+        out[o[lo[m] + d]] = True
+    return out
+
+
+def test_partner_key_across_events_and_groups():
+    # (event e, highest group) and (event e + 1, group 0) at the same time in different layers: no partner
+    ev = np.array([3, 4], np.int64)
+    chan = np.array([4 * 9, 0])                 # bars 9 and 0
+    group = np.zeros(10, np.int64)
+    group[9] = 7
+    layer = np.arange(10) % 2
+    time = np.array([100.0, 100.0])
+    assert not N.partner_flag(ev, chan, time, group=group, other=layer).any()
+    # many events and groups: the same flags as the original key (bit-identical for non-negative groups)
+    rng = np.random.default_rng(11)
+    n = 20000
+    ev = np.sort(rng.integers(0, 3000, n))
+    chan = rng.integers(0, 4 * 50, n)
+    time = rng.uniform(0, 2000, n)
+    group, layer = rng.integers(0, 8, 50), rng.integers(0, 4, 50)
+    for kw in ({}, {"group": group, "other": layer}):
+        assert np.array_equal(N.partner_flag(ev, chan, time, 20.0, 4, **kw), _old_key_flag(ev, chan, time, 20.0, 4, **kw))
+    # negative group ids (e.g. -1 = unassigned) do not alias groups of the neighbouring event
+    gneg = np.array([-1, 3])
+    assert not N.partner_flag(np.array([0, 1]), np.array([4, 0]), np.array([5.0, 5.0]), group=gneg,
+                              other=np.array([0, 1])).any()
+
+
+def test_nchan_per_bar_is_used():
+    rng = np.random.default_rng(7)
+    P = _pulses(rng, 500)                       # signal pairs on channels 4b and 4b + 2
+    wi, noise = N.noise_waveforms(P["ev"], P["chan"], P["time"], P["wf"], nchan_per_bar=4)
+    assert not noise[P["pe"] > 20].any()        # 4 channels per bar: one bar, a pair
+    wi, noise = N.noise_waveforms(P["ev"], P["chan"], P["time"], P["wf"], nchan_per_bar=2)
+    assert noise[P["pe"] > 20].all()            # 2 channels per bar: bars 2b and 2b + 1, two lone pulses
+    m4 = N.NoiseModel.fit(P, 500, 2304, nchan_per_bar=4)
+    m2 = N.NoiseModel.fit(P, 500, 2304, nchan_per_bar=2)
+    assert m2.rate.sum() > m4.rate.sum()        # fit forwards nchan_per_bar: the pairs become noise waveforms
