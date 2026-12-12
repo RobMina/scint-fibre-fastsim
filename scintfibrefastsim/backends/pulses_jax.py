@@ -1,8 +1,9 @@
 """JAX twin of ``pulses``: the peak search, fit window, near-threshold test, Gumbel shape and std::round as traceable
 functions over fixed shapes, for use inside a caller's jit.
 
-The floating dtype follows the waveform ``y`` (float32 or float64): no function creates a float of its own dtype, so
-results match ``pulses`` in float64 and are its float32 counterparts in float32. The peak search is a ``lax.scan``
+The floating dtype follows the waveform ``y`` (float32 or float64): no function creates a float of its own dtype. The
+peak search, fit window, near-threshold test and rounding equal ``pulses`` exactly on the same values; ``gumbel``
+agrees to a few ulps (XLA's exp against libm's). The peak search is a ``lax.scan``
 over samples (or a ``lax.fori_loop`` up to a traced bound) carrying (found, rising, peak start, peak end) per
 waveform; the fit window replaces the stepwise monotonic walk with masked gathers. x64 is enabled at import (64-bit
 sample indices).
