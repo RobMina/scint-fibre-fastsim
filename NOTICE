@@ -23,6 +23,9 @@ CrvSiPMChargeGenerator, CrvWaveformsGenerator, MakeCrvWaveforms and MakeCrvDigis
 The NOvA APD backend, geometry-family helpers, Geant4
 validation hooks, Diátaxis docs and examples were written for this package.
 
+The data-driven noise-pulse model (scintfibrefastsim.backends.noise) was copied from
+crvfastsim.reco.noise in RobMina/mu2e-fastsim, which takes it from here.
+
 Cite CRVStandalone and Offline ports when publishing tables derived from this code.
 
 No experiment-internal inputs, conditions, data, libraries or physics results are part
