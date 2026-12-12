@@ -7,7 +7,8 @@ table formats stay in the experiment adapters that depend on this package.
 Stochastic SiPM chain (NumPy references here; JAX twins in ``sipm_pixel_jax`` and ``waveform_jax``, imported on
 demand): ``sipm_pixel`` (pixelated SiPM: recovery, cross-talk, thermal noise, afterpulses) and ``waveform``
 (single-PE-template waveforms, noise, zero suppression, ADC). ``noise``: a data-driven model of noise pulses
-(dark counts, cross-talk, electronics) fitted on reco pulses and resampled per event (NumPy).
+(dark counts, cross-talk, electronics) fitted on reco pulses and resampled per event (NumPy). Pulse finding on the
+digitised waveforms: ``pulses`` (peak search, fit window, Gumbel shape; JAX twin ``pulses_jax``).
 """
 
 from .base import Arrival, PhotosensorBackend

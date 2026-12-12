@@ -24,6 +24,11 @@ Mu2e/Offline CRVResponse modules MakeCrvPhotons, CrvPhotonGenerator, MakeCrvSiPM
 CrvSiPMChargeGenerator, CrvWaveformsGenerator, MakeCrvWaveforms and MakeCrvDigis
 (Apache-2.0); the default SiPM and front-end parameters are the public Offline values.
 
+The pulse finder (scintfibrefastsim.backends.pulses and pulses_jax) was copied from
+crvfastsim.reco.pulsefit and pulsefit_jax in RobMina/mu2e-fastsim, which takes it from here.
+Those are ports of the public Mu2e/Offline CRVReco modules MakeCrvRecoPulses and
+CrvRecoPulsesFinder (FindNextPeak) (Apache-2.0).
+
 The NOvA APD backend, geometry-family helpers, Geant4
 validation hooks, Diátaxis docs and examples were written for this package.
 
