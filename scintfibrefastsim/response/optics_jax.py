@@ -19,6 +19,9 @@ as the reference computes them; the table reads (probability, attenuation beyond
 arrival-time moments are float64, as in the reference. The per-point sums follow NumPy's row-sum order (its
 eight-accumulator pairwise sum), so the twin agrees with the reference to rounding: compilers may fuse a multiply and
 an add (one rounding instead of two), which can move a value by an ulp and, rarely, a point across a bin edge.
+This assumes the reference's usual argument types: table half lengths, attenuation, signal speed and coating as
+Python floats (rounded to ``dtype`` where they meet device-float arrays) and float64 bin edges; the reference
+promotes differently for NumPy float64 scalars or float32 edges, the twin does not.
 x64 is enabled at import (64-bit indices and float64 table reads).
 """
 from __future__ import annotations
@@ -38,8 +41,6 @@ jax.config.update("jax_enable_x64", True)
 
 F64 = np.dtype("float64")
 SCALED, NATIVE_RECT, NATIVE_TRI = 0, 1, 2      # row modes
-ROW_FLOAT = ("lin", "lout", "hl")              # per-row inputs in the device float
-ROW_KEYS = ("tid", "mode", "lin", "lout", "hl", "coat_t", "coat_w", "coat", "orient", "c1", "dedx", "c2", "sides")
 
 __all__ = ["DeviceTables", "scaled_rows", "native_rows", "concat_rows", "light", "expected_pe", "expected_pe_native"]
 
@@ -47,26 +48,38 @@ __all__ = ["DeviceTables", "scaled_rows", "native_rows", "concat_rows", "light",
 class DeviceTables:
     """``TableModel`` grids stacked on the device, float64 (the reference reads its tables in float64). Row ``tid``
     i reads ``tables[i]``; ``index(table)`` gives it. Tables without delay statistics (``dstat`` None) give the
-    propagation-only arrival time, as ``TableModel.delay_at`` does."""
+    propagation-only arrival time, as ``TableModel.delay_at`` does. The arrays are copied when stacked: a table
+    changed in place afterwards is not seen."""
 
     def __init__(self, tables):
         T = list(tables)
         if not T:
             raise ValueError("DeviceTables needs at least one table")
+        for t in T:
+            sh = np.shape(t.prob)
+            if len(sh) != 3 or tuple(len(getattr(t, "e" + a)) - 1 for a in "xyz") != sh:
+                raise ValueError(f"table {t.name}: prob shape {sh} does not match its bin edges")
+            if t.dstat is not None:
+                miss = [k for k in O.DELAY_STATS if k not in t.dstat]
+                bad = [k for k in O.DELAY_STATS if k in t.dstat and np.size(t.dstat[k]) != np.size(t.prob)]
+                if miss or bad:
+                    raise ValueError(f"table {t.name}: delay statistics missing {miss} or of the wrong size {bad}")
         self.tables = T
         self._ids = {id(t): i for i, t in enumerate(T)}
-        edges = {}
+        edges, estart = {}, {}
         for a in "xyz":
-            E = max(len(getattr(t, "e" + a)) for t in T)
-            edges[a] = np.stack([np.concatenate([np.asarray(getattr(t, "e" + a), F64),
-                                                 np.full(E - len(getattr(t, "e" + a)), np.inf)]) for t in T])
+            e = [np.asarray(getattr(t, "e" + a), F64) for t in T]
+            edges[a] = np.concatenate(e)                                     # flat, per-table start offsets
+            estart[a] = np.r_[0, np.cumsum([len(x) for x in e])[:-1]].astype(np.int64)
         shape = np.array([t.prob.shape for t in T], np.int64)
+        self.nbits = int(np.ceil(np.log2(shape.max() + 2))) + 1                 # binary-search steps (static)
         size = shape.prod(1)
         dstat = {k: np.concatenate([np.asarray(t.dstat[k], F64).ravel() if t.dstat is not None else np.zeros(s)
                                     for t, s in zip(T, size)]) for k in O.DELAY_STATS}
         self.arrays = dict(
             ex=jnp.asarray(edges["x"]), ey=jnp.asarray(edges["y"]), ez=jnp.asarray(edges["z"]),
-            ne=jnp.asarray(shape + 1),                                       # real edge counts per axis
+            sx=jnp.asarray(estart["x"]), sy=jnp.asarray(estart["y"]), sz=jnp.asarray(estart["z"]),
+            ne=jnp.asarray(shape + 1),                                       # edge counts per axis
             shape=jnp.asarray(shape),
             offset=jnp.asarray(np.r_[0, np.cumsum(size)[:-1]].astype(np.int64)),
             prob=jnp.asarray(np.concatenate([np.asarray(t.prob, F64).ravel() for t in T])),
@@ -140,7 +153,12 @@ def native_rows(tables, local_in, local_out, halflen, p_mu, table, yield_per_mev
 
 
 def concat_rows(parts):
-    """Rows of several scaled_rows / native_rows calls as one set (in order). Either all or none carry nphot."""
+    """Rows of several scaled_rows / native_rows calls as one set (in order). Either all or none carry nphot; all
+    made for the same float."""
+    if not parts:
+        raise ValueError("concat_rows: no rows")
+    if len({p["lin"].dtype for p in parts}) > 1:
+        raise ValueError("concat_rows: rows made for different floats")
     parts = [p for p in parts if len(p["tid"])] or parts[:1]
     has = {"nphot" in p for p in parts}
     if len(has) > 1:
@@ -171,15 +189,25 @@ def _np_rowsum(x):
     return _np_rowsum(x[..., :n2]) + _np_rowsum(x[..., n2:])
 
 
-def _find_bin(edges, ne, v):
-    """arrivals.find_bin per row: edges [n, E] (+inf padded), ne [n] real edge counts, v [n, K] float64."""
-    i = jax.vmap(lambda e, q: jnp.searchsorted(e, q, side="left"))(edges, v)
-    i = jnp.where(v == edges[:, :1], 1, i)
+def _find_bin(flat, start, ne, v, nbits):
+    """arrivals.find_bin per row on the flat edges of every table: each row's edges are flat[start : start + ne]
+    (start, ne [n]); v [n, K] float64. A fixed-step binary search (searchsorted side "left"), no per-row edge copy."""
+    s = start[:, None]
+    lo = jnp.broadcast_to(s, v.shape)
+    hi = lo + ne[:, None]
+    for _ in range(nbits):
+        act = lo < hi
+        mid = (lo + hi) // 2
+        right = flat[jnp.where(act, mid, s)] < v
+        lo = jnp.where(act & right, mid + 1, lo)
+        hi = jnp.where(act & ~right, mid, hi)
+    i = lo - s
+    i = jnp.where(v == flat[start][:, None], 1, i)
     return jnp.where((i >= 1) & (i <= ne[:, None] - 1), i - 1, -1)
 
 
-@partial(jax.jit, static_argnames=("K", "times", "dtype"))
-def _light(tab, rows, K, times, dtype):
+@partial(jax.jit, static_argnames=("K", "times", "dtype", "nbits"))
+def _light(tab, rows, K, times, dtype, nbits):
     f = jnp.dtype(dtype)
     tid, mode = rows["tid"], rows["mode"]
     lin, lout, hl = rows["lin"].astype(f), rows["lout"].astype(f), rows["hl"].astype(f)
@@ -207,7 +235,7 @@ def _light(tab, rows, K, times, dtype):
     t2, w2 = 2 * hl[:, None, 0], 2 * hl[:, None, 1]
     coat = rows["coat"][:, None]
     tri_x = rows["orient"].astype(f)[:, None] * p0 + t2 / 6
-    ln = jnp.hypot(w2 / 2, t2)
+    ln = jnp.sqrt((w2 / 2).astype(F64) ** 2 + t2.astype(F64) ** 2).astype(f)      # hypot, correctly rounded
     tri_in = ((-tri_x).astype(F64) <= (t2 / 3).astype(F64) - coat) & \
              (((w2 / 2) * tri_x + t2 * jnp.abs(p1)).astype(F64) <= (w2 * t2 / 3).astype(F64) - coat * ln.astype(F64))
     m = mode[:, None]
@@ -221,10 +249,10 @@ def _light(tab, rows, K, times, dtype):
     ne = tab["ne"][tid]
     shp = tab["shape"][tid]
     xq = jnp.where(fold[:, :1], jnp.abs(xt), xt).astype(F64)
-    bx = _find_bin(tab["ex"][tid], ne[:, 0], xq)
-    ey = tab["ey"][tid]
-    by = [_find_bin(ey, ne[:, 1], jnp.where(fold[:, 1:], jnp.abs(y), y).astype(F64)) for y in (yt, -yt)]
-    ez = tab["ez"][tid]
+    bx = _find_bin(tab["ex"], tab["sx"][tid], ne[:, 0], xq, nbits)
+    by = [_find_bin(tab["ey"], tab["sy"][tid], ne[:, 1], jnp.where(fold[:, 1:], jnp.abs(y), y).astype(F64), nbits)
+          for y in (yt, -yt)]
+    sz = tab["sz"][tid]
     zlast = tab["zlast"][tid][:, None]
     h2 = half[:, 2].astype(f)[:, None]
     atten = tab["atten"][tid][:, None]
@@ -247,7 +275,7 @@ def _light(tab, rows, K, times, dtype):
         zt = dist - h2
         zt64 = zt.astype(F64)
         beyond = zt64 > zlast
-        bz = _find_bin(ez, ne[:, 2], jnp.where(beyond, zlast, zt64))
+        bz = _find_bin(tab["ez"], sz, ne[:, 2], jnp.where(beyond, zlast, zt64), nbits)
         extra = jnp.where(beyond, zt64 - zlast, 0.0)
         psum = 0
         look = []
@@ -320,13 +348,13 @@ def light(tables, rows, n_samples=O.N_SAMPLES, times=None, dtype=np.float64):
     if times is not None and times not in O.DELAY_STATS:
         raise ValueError(f"times must be None or one of {O.DELAY_STATS}")
     n = len(rows["tid"])
-    if n == 0:
+    if n == 0:                                   # as the reference: PE in dtype, the times float64
         z = np.zeros((0, 2), dtype)
-        return z if times is None else (z, np.zeros((0, 2), dtype), np.zeros((0, 2), dtype))
+        return z if times is None else (z, np.zeros((0, 2)), np.zeros((0, 2)))
     if rows["lin"].dtype != dtype:
         raise ValueError(f"rows were made for {rows['lin'].dtype}, not {dtype}")
     out = _light(tables.arrays, {k: jnp.asarray(v) for k, v in _pad(rows, n).items()}, int(n_samples), times,
-                 dtype.name)
+                 dtype.name, tables.nbits)
     if times is None:
         return np.asarray(out)[:n]
     return tuple(np.asarray(o)[:n] for o in out)
@@ -335,13 +363,18 @@ def light(tables, rows, n_samples=O.N_SAMPLES, times=None, dtype=np.float64):
 _ONE = {}
 
 
+def _arrays_of(t):
+    return (t.prob, t.ex, t.ey, t.ez, t.dstat, t.half, t.atten, t.fold_x, t.fold_y, t.inv_v)
+
+
 def _tables_of(table):
+    """One-table DeviceTables, cached while the table object and its arrays are the same objects."""
     got = _ONE.get(id(table))
-    if got is None or got[0] is not table:
+    if got is None or got[0] is not table or any(a is not b for a, b in zip(got[1], _arrays_of(table))):
         if len(_ONE) > 64:
             _ONE.clear()
-        got = _ONE[id(table)] = (table, DeviceTables([table]))
-    return got[1]
+        got = _ONE[id(table)] = (table, _arrays_of(table), DeviceTables([table]))
+    return got[2]
 
 
 def expected_pe(local_in, local_out, halflen, p_mu, table, yield_per_mev, d, d_ref, sides, cfg=O.OpticsConfig(),
