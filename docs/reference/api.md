@@ -30,6 +30,7 @@
 - `birks`, `attenuation`, `fibre_transport`, `light`; `CellTable`, `tabulate`, `lookup` (NumPy or JAX)
 - `arrivals`: `PhotonTable`, `SourceTable`, `substep_photons`, `find_bin`, `flat_bin`, `beta_of`, `cerenkov_per_mm`, `draw_counts`, `per_substep` (NumPy); `arrivals_jax`: `DeviceTable(L, dtype)`, `substep_photons`, `device_photons`, `kernel_a`, `kernel_b` (JAX)
 - `optics`: `OpticsConfig`, `TableModel`, `delay_stats`, `capture_factor`, `expected_pe`, `expected_pe_native`, `arrival_moments`, `light_yield_profile`, `light_yield_profile_native`, `native_yield`, `check_native_table` (NumPy): expected PE per strip end along chords from a photon-arrival lookup table, scaled from another cross-section or the strip's own; stopping power, coating, PE per arrival and fibre diameters are arguments
+- `optics_jax`: `DeviceTables(tables)`, `scaled_rows`, `native_rows`, `concat_rows`, `light(tables, rows, n_samples, times, dtype)`, `expected_pe`, `expected_pe_native` (JAX): the `optics` reference on the device, any number of tables, modes and strips in one call; rows may carry their own photon number (per-deposit callers); float32 or float64, agreeing with the reference to rounding
 
 ## `scintfibrefastsim.validation`
 
