@@ -13,7 +13,7 @@ Per channel:
 4. Gaussian electronic noise (``noise`` V) on every sample;
 5. zero suppression: a ``samples_zs``-sample digi starts at sample i if any of samples i-2..i+2 exceeds
    ``min_voltage``, the start lies inside the digitisation window, and the scan resumes after the digi;
-6. ``ADC = int16(V * adc_conversion + pedestal + 0.5)`` clipped to [``min_adc``, ``max_adc``];
+6. ``ADC = int16(clip(V * adc_conversion + pedestal + 0.5, min_adc, max_adc))`` (clamped before the narrowing);
    ``starttdc = lrint((start - tdc0) / period)``.
 
 ``tdc0`` (the clock phase) is per channel and an input. ``cfg`` is any object with the ``FrontEndConfig`` fields (the
@@ -206,12 +206,19 @@ def cluster_layout(chan, time, tdc0_of_chan, cfg, template, *, period, gap_perio
                 maxn=maxn, need=need)
 
 
-def lockstep_index(time, t_start, period, precision):
-    """``template_lockstep`` indexing per charge: (first sample it reaches, template index there, template step per
-    sample). time, t_start [Q] (its cluster's start); NumPy float64."""
+def lockstep_step(period, precision):
+    """Template points per clock period in ``template_lockstep`` mode; ValueError unless the period is a multiple of
+    the template precision."""
     step = int(np.rint(period / precision))
     if step < 1 or abs(step * precision - period) > 1e-6:
         raise ValueError("template_lockstep needs a clock period that is a multiple of single_pe_precision")
+    return step
+
+
+def lockstep_index(time, t_start, period, precision):
+    """``template_lockstep`` indexing per charge: (first sample it reaches, template index there, template step per
+    sample). time, t_start [Q] (its cluster's start); NumPy float64."""
+    step = lockstep_step(period, precision)
     wi = np.rint(np.maximum(np.ceil((time - t_start) / period), 0.0)).astype(np.int64)
     si = np.rint((wi * period + t_start - time) / precision).astype(np.int64)
     k = np.where(si < 0, (-si + step - 1) // step, 0)  # (rounding only) the first sample at or after the charge

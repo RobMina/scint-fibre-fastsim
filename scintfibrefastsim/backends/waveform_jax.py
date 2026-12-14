@@ -26,7 +26,7 @@ import jax.numpy as jnp
 from jax import lax
 
 from .._device import as_float, check_dtype
-from .waveform import _opt, adc_counts, cluster_layout
+from .waveform import _opt, adc_counts, cluster_layout, lockstep_step
 
 jax.config.update("jax_enable_x64", True)
 
@@ -147,6 +147,8 @@ def synthesize(chan, time, charge, tdc0_of_chan, cfg, template, *, period, gap_p
     stock_scan opts into the start gate inside the window and the nested-loop advance; default output is unchanged.
     """
     dtype = check_dtype(dtype)
+    if _opt(cfg, "template_lockstep"):
+        lockstep_step(period, cfg.single_pe_precision)       # the NumPy reference's check: the period is a multiple
     pk = pack(chan, time, charge, tdc0_of_chan, cfg, template, period=period, gap_periods=gap_periods, Q=Q, L=L)
     key = rng_key if rng_key is not None else jax.random.PRNGKey(0)
     wave, adc, starts, last = synth_dense(pk["T"], pk["W"], pk["n"], pk["t_start"], pk["keep"], pk["tmpl"], key,

@@ -219,6 +219,99 @@ def test_defaults_keep_the_original_front_end():
     assert all(np.array_equal(a[k], b[k]) for k in a)
 
 
+def _pre_options_digis(chan, time, charge, tdc0, cfg, tmpl, window, period=PERIOD, gap_periods=4):
+    """Pure-Python transcription of the front end before the options (the default path): per channel, per cluster,
+    per charge, the template index rounded at every sample; independent of cluster_layout and _synthesize."""
+    import math
+    tm = [float(x) for x in tmpl]
+    S, vmax, zs = len(tm), max(tm), cfg.samples_zs
+    gap = cfg.single_pe_max_time + gap_periods * period
+    nreach = math.ceil(cfg.single_pe_max_time / period) + 2
+    out = []
+    for c in np.unique(chan):
+        sel = chan == c
+        clusters = []
+        for t, q in zip(time[sel].tolist(), charge[sel].tolist()):
+            if not clusters or t - clusters[-1][-1][0] > gap:
+                clusters.append([])
+            clusters[-1].append((t, q))
+        for cl in clusters:
+            if not len(cl) * vmax >= cfg.min_voltage:
+                continue
+            t0 = float(tdc0[c])
+            start = math.ceil((cl[0][0] - period - t0) / period) * period + t0
+            length = int(math.floor((cl[-1][0] - cl[0][0] + cfg.single_pe_max_time) / period))
+            wave = {}
+            for t, q in cl:
+                w = q / cfg.single_pe_reference_charge
+                j0 = max(math.ceil((t - start) / period), 0)
+                for j in range(j0, j0 + nreach):
+                    st = j * period + start - t
+                    ti = round(st / cfg.single_pe_precision)
+                    if st >= 0 and ti < S:
+                        wave[j] = wave.get(j, 0.0) + tm[ti] * w
+                        length = max(length, j + 1)
+            wave = [wave.get(j, 0.0) for j in range(length)]
+            i = 0
+            while i < length:
+                if any(wave[j] > cfg.min_voltage for j in range(max(i - 2, 0), min(i + 3, length))):
+                    ds = start + i * period
+                    if window[0] <= ds <= window[1]:
+                        out.append((int(c), ds, [wave[i + k] if i + k < length else 0.0 for k in range(zs)]))
+                        i += zs
+                        continue
+                i += 1
+    return sorted(out, key=lambda d: (d[0], d[1]))
+
+
+@pytest.mark.parametrize("backend", ("numpy", "jax_float64", "jax_float32"))
+def test_defaults_match_the_pre_options_transcription(backend):
+    """The default front end against the transcription of the code before the options, values inside the int16 range
+    (where the ADC clamp order does not matter)."""
+    cfg = WF.FrontEndConfig()
+    tmpl = _template(cfg)
+    chan, t, q, tdc0 = _charges(cfg)
+    window = (0.0, 1e5)
+    ref = _pre_options_digis(chan, t, q, tdc0, cfg, tmpl, window)
+    rv = np.array([d[2] for d in ref])
+    assert len(ref) > 20 and np.max(np.abs(rv * cfg.adc_conversion + cfg.pedestal)) < 30000
+    if backend == "numpy":
+        got = WF.synthesize(chan, t, q, tdc0, cfg, tmpl, period=PERIOD, window=window)
+    else:
+        pytest.importorskip("jax")
+        from scintfibrefastsim.backends import waveform_jax as WJ
+        got = WJ.synthesize(chan, t, q, tdc0, cfg, tmpl, period=PERIOD, window=window, dtype=backend[4:])
+    assert got["chan"].tolist() == [d[0] for d in ref]
+    assert np.allclose(got["start"], [d[1] for d in ref], rtol=0, atol=1e-9 if backend != "jax_float32" else 1e-3)
+    if backend == "numpy":
+        assert got["start"].tolist() == [d[1] for d in ref]
+        assert np.array_equal(got["volt"], rv)                              # same sums, same order
+        assert np.array_equal(got["adc"], WF.adc_counts(rv, cfg))
+    elif backend == "jax_float64":
+        assert np.max(np.abs(got["volt"] - rv)) < 1e-12 and np.array_equal(got["adc"], WF.adc_counts(rv, cfg))
+    else:
+        assert got["volt"].dtype == np.float32
+        d = np.abs(got["volt"] - rv)
+        assert np.max(d) < 0.01 and np.mean(d > 1e-5) < 0.02 and np.mean(got["adc"] == WF.adc_counts(rv, cfg)) > 0.98
+
+
+@pytest.mark.parametrize("dtype", ("float32", "float64"))
+def test_jax_adc_saturates_and_lockstep_checks_the_period(dtype):
+    pytest.importorskip("jax")
+    from scintfibrefastsim.backends import waveform_jax as WJ
+    cfg = WF.FrontEndConfig(min_voltage=0.0)
+    tmpl = _template(cfg)
+    n = 400                                              # 400 coincident charges: ~24 V, far above max_adc
+    chan, t = np.zeros(n, np.int64), np.full(n, 300.0)
+    q = np.full(n, cfg.single_pe_reference_charge)
+    a = WF.synthesize(chan, t, q, np.zeros(1), cfg, tmpl, period=PERIOD)
+    b = WJ.synthesize(chan, t, q, np.zeros(1), cfg, tmpl, period=PERIOD, dtype=dtype)
+    assert a["adc"].max() == b["adc"].max() == cfg.max_adc and np.array_equal(a["adc"], b["adc"])
+    bad = WF.FrontEndConfig(single_pe_precision=0.3, template_lockstep=True)
+    with pytest.raises(ValueError, match="multiple"):
+        WJ.synthesize(chan, t, q, np.zeros(1), bad, tmpl, period=PERIOD, dtype=dtype)
+
+
 def test_resample_about_peak_by_hand():
     out = WF.resample_template_about_peak([0.0, 10.0, 20.0], [0.0, 1.0, 0.0], 1.0, 0.5, 2.0, 30.0)
     # stretched points 5, 10, 15 (peak fixed at 10), values 0, 2, 0; zero before 5; stops at the last point
