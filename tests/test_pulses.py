@@ -69,3 +69,17 @@ def test_jax_twin_matches(dtype):
     assert g.dtype == dtype
     np.testing.assert_allclose(np.asarray(g), P.gumbel(t, 1000.0, 100.0, 12.0), rtol=1e-5 if dtype == "float32" else 1e-14,
                                atol=1e-3 if dtype == "float32" else 1e-12)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_gumbel_with_echo(dtype):
+    t = np.arange(40) * PERIOD
+    ref = P.gumbel(t, 900.0, 100.0, 15.0) + P.gumbel(t, 900.0 * 0.07, 151.0, 15.0 * 0.75)
+    assert np.array_equal(P.gumbel_with_echo(t, 900.0, 100.0, 15.0, 0.07, 51.0, 0.75), ref)
+    pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from scintfibrefastsim.backends import pulses_jax as PJ
+    got = PJ.gumbel_with_echo(jnp.asarray(t, dtype), jnp.asarray(900.0, dtype), jnp.asarray(100.0, dtype),
+                              jnp.asarray(15.0, dtype), 0.07, 51.0, 0.75)
+    assert np.asarray(got).dtype == np.dtype(dtype)
+    assert np.allclose(np.asarray(got), ref, rtol=1e-5 if dtype == "float32" else 1e-12, atol=1e-3)

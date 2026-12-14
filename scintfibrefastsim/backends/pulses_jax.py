@@ -16,7 +16,7 @@ from jax import lax
 
 jax.config.update("jax_enable_x64", True)
 
-__all__ = ["near_peak", "gumbel", "find_peak", "fit_window", "round_half_away"]
+__all__ = ["near_peak", "gumbel", "gumbel_with_echo", "find_peak", "fit_window", "round_half_away"]
 
 
 def near_peak(y, valid, thr, edge):
@@ -32,6 +32,13 @@ def gumbel(t, A, mu, b):
     """Gumbel pulse A exp(-z - exp(-z)), z = (t - mu) / b."""
     z = (t - mu) / b
     return A * jnp.exp(-z - jnp.exp(-z))
+
+
+def gumbel_with_echo(t, A, mu, b, height_scale, time_shift, beta_scale):
+    """A Gumbel pulse plus a delayed copy of it (an echo, e.g. the ringing of a shaping filter) whose parameters follow
+    from the primary's: gumbel(A, mu, b) + gumbel(A * height_scale, mu + time_shift, b * beta_scale), summed before
+    any rounding. Subtracting round(gumbel_with_echo(...)) removes the pulse and its echo."""
+    return gumbel(t, A, mu, b) + gumbel(t, A * height_scale, mu + time_shift, b * beta_scale)
 
 
 def find_peak(y, n, start, active, min_adc, bound=None):
