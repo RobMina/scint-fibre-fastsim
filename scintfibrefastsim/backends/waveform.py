@@ -234,7 +234,13 @@ def adc_counts(volt, cfg):
 
 def synthesize(chan, time, charge, tdc0_of_chan, cfg, template, *, period, gap_periods=4, window=(0.0, 1e5),
                rng=None, max_charges=2_000_000):
-    """Zero-suppressed digis from SiPM charges, in batches of whole charge clusters (memory ~ 10 x charges per batch).
+    """Zero-suppressed digis from SiPM charges, in batches of whole charge clusters (at most ``max_charges`` charges,
+    unless one cluster has more).
+
+    Memory per batch ~ charges x the samples each charge reaches (up to ceil(single_pe_max_time / period) + 2, or the
+    end cap) scatter entries, plus clusters x the batch's longest waveform for the dense waveforms: about 10 x charges
+    for a 100 ns template, but ~30x more for a 4000 ns one. Callers with long templates scale ``max_charges`` down by
+    the reach; the dense term is not bounded by the batching (long chained clusters make long waveforms).
 
     chan [Q] channel id per charge (any int label, charges grouped by chan and time-ordered within it), time [Q] ns,
     charge [Q] C, tdc0_of_chan: callable or array mapping chan -> clock phase [ns]; template: resampled single-PE
