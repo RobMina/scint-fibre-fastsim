@@ -200,7 +200,7 @@ def test_parameter_change_does_not_recompile(closure):
     et = EJ.ExpectedTable(L, "float64")
     SB = EJ.capacity(rows["nsub"], 1 << 12)
     EJ.expected_arrivals(et, rows, nslots, chunk=1 << 12, SB=SB)
-    fn = et._kernels[(SB, nslots, 1 << 12, "linear", False)]
+    (fn,) = [f for k, f in et._kernels.items() if k[:5] == (SB, nslots, 1 << 12, "linear", False)]
     n0 = fn._cache_size()
     EJ.expected_arrivals(et, dict(rows, dev=rows["dev"] * 1.1, mu=rows["mu"] * 0.5), nslots, chunk=1 << 12, SB=SB)
     assert fn._cache_size() == n0
