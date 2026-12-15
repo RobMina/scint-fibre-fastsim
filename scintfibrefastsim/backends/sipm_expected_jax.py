@@ -92,7 +92,8 @@ def _neighbour_lists(cfg, npix):
 def pixel_classes(pmap, cfg, n_classes=32):
     """:class:`PixelClasses` of a photon map (module docstring). ``n_classes``: classes of photon-receiving pixels
     (equal photon share), or None for one pixel per class; alive pixels that are a neighbour of a photon-receiving
-    pixel but get no photons form one more class."""
+    pixel but get no photons form one more class. Pixels two or more steps from every photon-receiving pixel are not
+    modelled, so a cross-talk cascade stops at the "near" class (an effect of order (q p)^2 of the charge)."""
     m2, alive2 = pixel_probabilities(pmap, cfg)
     npix = m2.shape[0]
     m, alive = m2.ravel(), alive2.ravel()

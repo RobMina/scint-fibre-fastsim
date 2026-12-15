@@ -32,6 +32,16 @@ def test_expected_per_substep_is_the_sampled_mean(avg, nsub):
     assert abs(draws.mean() - e) < 5 * se + 1e-9 * max(1.0, e), (draws.mean(), e, se)
 
 
+@pytest.mark.parametrize("avg,nsub", [(10.5, 1), (14.0, 1), (19.0, 1), (40.0, 2), (12.0, 3), (5.0e3, 20)])
+def test_expected_per_substep_gauss_branch_is_exact(avg, nsub):
+    # the Gauss branch against a direct sum of P(Y >= j - 1/2) over every threshold (window and wide forms alike)
+    from scipy.special import ndtr
+    m, s = avg / nsub, np.sqrt(avg) / nsub
+    j = np.arange(1, int(m + 40 * s) + 2)
+    ref = float(np.sum(ndtr((m - (j - 0.5)) / s)))
+    assert float(EJ.expected_per_substep(jnp.asarray(avg, jnp.float64), nsub)) == pytest.approx(ref, abs=5e-8)
+
+
 def test_expected_per_substep_keeps_the_rounding():
     # 150 photons over 200 substeps: N / nsub ~ 0.75 +- 0.061 rounds to 1 unless below 0.5 (Phi(-4.08) = 2.2e-5), so
     # the mean is 1 - 2.2e-5, not 0.75
@@ -193,6 +203,55 @@ def test_position_gradient_exists_in_linear_mode(closure):
 
     g = jax.grad(f)(jnp.asarray([0.0]))
     assert np.isfinite(float(g[0])) and float(g[0]) != 0.0
+
+
+def test_float32_geometry_gradients_are_finite(closure):
+    # every substep evaluates the fibre angle: its gradient must stay finite where the cosine rounds to +-1 (float32)
+    L, rows, nslots, _, _ = closure
+    et = EJ.ExpectedTable(L, "float32")
+    SB = EJ.capacity(rows["nsub"], 1 << 12)
+    rr = dict(rows, avg=np.c_[rows["avg"][:, :2], np.full(len(rows["nsub"]), 50.0)])
+
+    def f(s, d):
+        return jnp.sum(EJ.expected_arrivals(et, dict(rr, s=s, d=d), nslots, interpolation="linear", chunk=1 << 12,
+                                            SB=SB)["counts"])
+
+    gs, gd = jax.grad(f, argnums=(0, 1))(jnp.asarray(rows["s"], jnp.float32), jnp.asarray(rows["d"], jnp.float32))
+    assert np.isfinite(np.asarray(gs)).all() and np.isfinite(np.asarray(gd)).all()
+    assert np.any(np.asarray(gs) != 0)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_capacity_padding_keeps_gradients_finite(closure, dtype):
+    # a real last row and a capacity far above the substep total: the padding must not reach exp(-mu z) overflow
+    L, rows, nslots, _, _ = closure
+    et = EJ.ExpectedTable(L, dtype)
+    R = len(rows["nsub"])
+    rr = dict(rows, d=np.c_[rows["d"][:, :2], np.full(R, -10.0)], nsub=np.ones(R, np.int64))
+    SB = 1 << 16
+
+    def f(v):
+        r = dict(rr, dev=jnp.asarray(rows["dev"]) * v[0], mu=jnp.full(R, 1.0) * v[1])
+        return jnp.sum(EJ.expected_arrivals(et, r, nslots, chunk=1 << 12, SB=SB)["counts"])
+
+    g = jax.grad(f)(jnp.asarray([1.0, 1e-3], dtype))
+    assert np.isfinite(np.asarray(g)).all()
+
+
+def test_float32_times_far_from_the_origin(closure):
+    # times near 1e6 ns with t_ref given in float64: the float32 mean time and histogram match float64
+    L, rows, nslots, _, _ = closure
+    T0 = 1.0e6
+    rr = dict(rows, t0=rows["t0"] + T0, t1=rows["t1"] + T0)
+    t_ref = np.full(nslots, T0)
+    grid = (t_ref, np.arange(0.0, 129.0))
+    out = {dt: EJ.expected_arrivals(EJ.ExpectedTable(L, dt), rr, nslots, t_ref=t_ref, grid=grid, chunk=1 << 12)
+           for dt in DTYPES}
+    ok = np.asarray(out["float64"]["counts"]) > 0
+    dt_ns = np.asarray(out["float32"]["mean_time"]) - np.asarray(out["float64"]["mean_time"])
+    assert np.max(np.abs(dt_ns[ok])) < 2e-3
+    np.testing.assert_allclose(np.asarray(out["float32"]["hist"]), np.asarray(out["float64"]["hist"]),
+                               rtol=1e-3, atol=1e-3 * float(np.max(out["float64"]["hist"])))
 
 
 def test_parameter_change_does_not_recompile(closure):

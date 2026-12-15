@@ -45,7 +45,9 @@ callers fold a speed ratio into ``t0`` / ``t1``); ``avg`` [R, 3] mean photon num
 ``nsub`` (integer); ``slot`` (integer in ``[0, n_slots)``).
 
 Precision: everything floating runs in ``dtype`` (float32 or float64); x64 stays on for indices. Times inside the
-kernel are relative to the slot's ``t_ref``, so float32 keeps sub-ns precision far from the time origin. Requires
+kernel are relative to the slot's ``t_ref``, taken in the inputs' precision before the cast, so float32 keeps
+sub-ns precision far from the time origin when ``t_ref`` and the row times come in float64; ``mean_time`` is returned
+in ``t_ref``'s precision. Requires
 ``hep-simlib`` (the ``expected`` extra).
 """
 from __future__ import annotations
@@ -82,7 +84,8 @@ def expected_per_substep(avg, nsub):
     Poisson: the sum over ``k < POISSON_TERMS``. Gauss: with ``Y = N / nsub ~ Normal(m, s)``,
     ``E[max(rint Y, 0)] = sum_{j >= 1} P(Y >= j - 1/2)``, exact over a window of ``GAUSS_WINDOW`` thresholds about
     ``m`` (the terms below it are 1, above it 0, to ``Phi(-10)``) while ``s <= GAUSS_SMAX``; wider, the rounding
-    averages out and the mean is ``m`` plus the clamp's ``s phi(m/s) - m Phi(-m/s)``.
+    averages out and the mean is ``m`` plus the clamp's ``s phi(m/s) - m Phi(-m/s)`` and the midpoint-rule boundary
+    terms at 0 (Euler-Maclaurin, two terms).
     """
     avg = jnp.asarray(avg)
     if avg.dtype.kind != "f":
@@ -104,7 +107,11 @@ def expected_per_substep(avg, nsub):
     ss = jnp.minimum(s, GAUSS_SMAX)
     e_win = (jlo - 1.0) + jnp.sum(ndtr((m[..., None] - (j - 0.5)) / ss[..., None]), axis=-1)
     z = m / s
-    e_wide = m + s * jnp.exp(-0.5 * z * z) * _INV_SQRT_2PI - m * ndtr(-z)
+    # E[max(Y, 0)] plus the midpoint-rule (Euler-Maclaurin) boundary terms of sum_j P(Y >= j - 1/2) at 0:
+    # -phi(z) / (24 s) - 7 (1 - z^2) phi(z) / (5760 s^3); the next one is below 1e-7 for s > GAUSS_SMAX and the
+    # periodic part is e^{-2 pi^2 s^2}
+    pdf = jnp.exp(-0.5 * z * z) * _INV_SQRT_2PI
+    e_wide = m + s * pdf - m * ndtr(-z) - pdf / (24.0 * s) - 7.0 * (1.0 - z * z) * pdf / (5760.0 * s ** 3)
     e_gauss = jnp.where(s <= GAUSS_SMAX, e_win, e_wide)
     return jnp.where(avg > POISSON_MAX_AVG, e_gauss, e_pois)
 
@@ -207,8 +214,12 @@ def _substeps(rows, ri, frac, hL, const, dtype):
     r = jnp.where(in1, r1, r0)
     dx, dy = rows["d"][ri, 0], rows["d"][ri, 1]
     norm = jnp.hypot(dx, dy) * r
-    cosang = jnp.clip((dx * x + dy * ry) / jnp.where(norm > 0, norm, 1.0), -1.0, 1.0)
-    phi = jnp.where(norm > 0, jnp.arccos(jnp.where(norm > 0, cosang, 1.0)), 0.0)
+    # the angle between the in-plane direction and the radius vector (the sampled chain's arccos of their cosine);
+    # atan2 keeps the gradient finite where the cosine is +-1 (arccos' derivative is infinite there)
+    good = norm > 0
+    cross = jnp.where(good, jnp.abs(dx * ry - dy * x), 0.0)
+    dot = jnp.where(good, dx * x + dy * ry, 1.0)
+    phi = jnp.where(good, jnp.arctan2(cross, dot), 0.0)
     infb = (jnp.abs(z) < hL) & (in0 | in1) & ~insc
     keys = {"x": ax, "y": y, "z": z, "beta": rows["beta"][ri], "theta": rows["theta"][ri], "phi": phi, "r": r}
     member = {"scint": insc, "ckscint": insc, "ckfiber": infb}
@@ -257,8 +268,12 @@ def _kernel(et, SB, n_slots, chunk, interpolation, with_hist, hist_sources=TABLE
     nchunks = SB // chunk
 
     def kernel(rows, t_ref, grid_t0, grid_edges, arrays):
+        # times relative to the slot's t_ref in the input precision, then in dtype (sub-ns in float32 at any t)
+        t_ref, grid_t0 = jnp.asarray(t_ref), jnp.asarray(grid_t0)
+        rows = dict(rows, t0=rows["t0"] - t_ref[rows["slot"]], t1=rows["t1"] - t_ref[rows["slot"]])
         rows = {k: as_float(v, dtype) for k, v in rows.items()}
-        t_ref, grid_t0, grid_edges = (as_float(jnp.asarray(a), dtype) for a in (t_ref, grid_t0, grid_edges))
+        grid_t0 = as_float(grid_t0 - t_ref, dtype)
+        grid_edges = as_float(jnp.asarray(grid_edges), dtype)
         arrays = jax.tree_util.tree_map(lambda a: as_float(a, dtype), arrays)
         timed, mean = et.rebuild(arrays)
         edges = arrays["edges"]
@@ -278,9 +293,10 @@ def _kernel(et, SB, n_slots, chunk, interpolation, with_hist, hist_sources=TABLE
             valid = idx < total
             k = idx - first[ri]
             frac = (k.astype(dtype) + 0.5) / jnp.maximum(nsub[ri], 1).astype(dtype)
+            frac = jnp.where(valid, frac, 0.5)       # capacity padding: inside its row (finite, zero-weight)
             z, t, keys, member = _substeps(rows, ri, frac, hL, const, dtype)
             slot = rows["slot"][ri]
-            trel = t - t_ref[slot]
+            trel = t
             base = rows["dev"][ri] * jnp.exp(-rows["mu"][ri] * z)
             for i, name in enumerate(TABLES):
                 tm = mean[name]
@@ -365,7 +381,8 @@ def expected_arrivals(et, rows, n_slots, *, t_ref=None, grid=None, interpolation
         (g0, ge), with_hist = grid, True
     fn = _kernel(et, SB, int(n_slots), int(chunk), interpolation, with_hist, tuple(hist_sources))
     counts, tsum, hist, clamped, by_src = fn(r, t_ref, g0, ge, et.arrays if arrays is None else arrays)
-    mt = as_float(jnp.asarray(t_ref), dtype) + jnp.where(counts > 0, tsum / jnp.where(counts > 0, counts, 1.0), 0.0)
+    t_ref = jnp.asarray(t_ref)          # mean time in t_ref's precision (relative part in dtype)
+    mt = t_ref + jnp.where(counts > 0, tsum / jnp.where(counts > 0, counts, 1.0), 0.0).astype(t_ref.dtype)
     out = dict(counts=counts, tsum=tsum, mean_time=mt, clamped=clamped, source_counts=by_src)
     if with_hist:
         out["hist"] = hist
