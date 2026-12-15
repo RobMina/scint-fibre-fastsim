@@ -70,6 +70,7 @@ GAUSS_WINDOW = 64           # half-integer thresholds summed exactly around the 
 GAUSS_SMAX = 3.0            # wider than this (sd of N / nsub), the rounding is unbiased to e^{-2 pi^2 s^2} < 1e-77
 UNITS = {"x": "mm", "y": "mm", "z": "mm", "beta": "1", "theta": "rad", "phi": "rad", "r": "mm"}
 DEFAULT_CHUNK = 1 << 14
+_INV_SQRT_2PI = float(1.0 / np.sqrt(2.0 * np.pi))   # a Python float: weakly typed, keeps float32 in float32
 
 
 # ------------------------------------------------------------------------------------------------ photon numbers
@@ -103,7 +104,7 @@ def expected_per_substep(avg, nsub):
     ss = jnp.minimum(s, GAUSS_SMAX)
     e_win = (jlo - 1.0) + jnp.sum(ndtr((m[..., None] - (j - 0.5)) / ss[..., None]), axis=-1)
     z = m / s
-    e_wide = m + s * jnp.exp(-0.5 * z * z) / np.sqrt(2 * np.pi) - m * ndtr(-z)
+    e_wide = m + s * jnp.exp(-0.5 * z * z) * _INV_SQRT_2PI - m * ndtr(-z)
     e_gauss = jnp.where(s <= GAUSS_SMAX, e_win, e_wide)
     return jnp.where(avg > POISSON_MAX_AVG, e_gauss, e_pois)
 
@@ -271,7 +272,7 @@ def _kernel(et, SB, n_slots, chunk, interpolation, with_hist, hist_sources=TABLE
         G = grid_edges.shape[0] - 1
 
         def body(carry, c):
-            counts, tsum, hist, clamped = carry
+            counts, tsum, hist, clamped, by_src = carry
             idx = c * chunk + jnp.arange(chunk)
             ri = ri_all[idx]
             valid = idx < total
@@ -286,23 +287,27 @@ def _kernel(et, SB, n_slots, chunk, interpolation, with_hist, hist_sources=TABLE
                 pos, ok = _source_positions(tm, order[name], keys, edges, nearest)
                 use = valid & member[name] & ok
                 safe = jnp.stack([cc[0] for cc in tm.centres])
-                pos = jnp.where(use[:, None], pos, safe[None, :])
+                pos = as_float(jnp.where(use[:, None], pos, safe[None, :]), dtype)
                 w = jnp.where(use, eN[ri, i] * base, 0.0)
-                y = tm.interpolate_yield(pos)                                        # [n, 2]: prob, prob x delay
+                # the table's centres and edges are float64 host values: keep every product in ``dtype``
+                y = as_float(tm.interpolate_yield(pos), dtype)                       # [n, 2]: prob, prob x delay
                 a = w * y[:, 0]
                 counts = counts.at[slot].add(a)
+                by_src = by_src.at[i, slot].add(a)
                 tsum = tsum.at[slot].add(a * trel + w * y[:, 1])
                 clamped = clamped + jnp.sum(use & (y[:, 0] * base > 1.0))
                 if with_hist and name in hist_sources:
                     resp = timed[name].expected(Steps(pos, w, t - grid_t0[slot], use))
-                    F = _cum_at(resp.cum[:, 0, :], resp.delay_edges, grid_edges[None, :] - resp.times[:, None])
-                    hist = hist.at[slot].add(jnp.diff(F, axis=1))
-            return (counts, tsum, hist, clamped), None
+                    F = _cum_at(as_float(resp.cum[:, 0, :], dtype), as_float(resp.delay_edges, dtype),
+                                grid_edges[None, :] - as_float(resp.times, dtype)[:, None])
+                    hist = hist.at[slot].add(as_float(jnp.diff(F, axis=1), dtype))
+            return (counts, tsum, hist, clamped, by_src), None
 
         zero = jnp.zeros(n_slots, dtype)
-        init = (zero, zero, jnp.zeros((n_slots, G if with_hist else 0), dtype), jnp.zeros((), jnp.int64))
-        (counts, tsum, hist, clamped), _ = jax.lax.scan(body, init, jnp.arange(nchunks))
-        return counts, tsum, hist, clamped
+        init = (zero, zero, jnp.zeros((n_slots, G if with_hist else 0), dtype), jnp.zeros((), jnp.int64),
+                jnp.zeros((len(TABLES), n_slots), dtype))
+        (counts, tsum, hist, clamped, by_src), _ = jax.lax.scan(body, init, jnp.arange(nchunks))
+        return counts, tsum, hist, clamped, by_src
 
     fn = jax.jit(kernel)
     et._kernels[key] = fn
@@ -323,7 +328,8 @@ def expected_arrivals(et, rows, n_slots, *, t_ref=None, grid=None, interpolation
     """Expected arrivals of ``rows`` (module docstring) summed per slot. Returns a dict of device arrays:
 
     ``counts`` [n_slots] expected arrivals; ``mean_time`` [n_slots] their mean time (``t_ref`` where counts is 0);
-    ``tsum`` [n_slots] summed expected arrival time relative to ``t_ref``; ``clamped`` the number of substeps whose
+    ``tsum`` [n_slots] summed expected arrival time relative to ``t_ref``; ``source_counts`` [3, n_slots] the
+    expected arrivals per source (``TABLES`` order); ``clamped`` the number of substeps whose
     arrival probability would exceed 1 (there the sampled chain clamps it, this does not); and with
     ``grid = (t0 [n_slots], edges [G + 1])`` ``hist`` [n_slots, G], the expected arrivals per bin of
     ``t0[slot] + edges`` (relative edges, increasing).
@@ -358,9 +364,9 @@ def expected_arrivals(et, rows, n_slots, *, t_ref=None, grid=None, interpolation
     else:
         (g0, ge), with_hist = grid, True
     fn = _kernel(et, SB, int(n_slots), int(chunk), interpolation, with_hist, tuple(hist_sources))
-    counts, tsum, hist, clamped = fn(r, t_ref, g0, ge, et.arrays if arrays is None else arrays)
+    counts, tsum, hist, clamped, by_src = fn(r, t_ref, g0, ge, et.arrays if arrays is None else arrays)
     mt = as_float(jnp.asarray(t_ref), dtype) + jnp.where(counts > 0, tsum / jnp.where(counts > 0, counts, 1.0), 0.0)
-    out = dict(counts=counts, tsum=tsum, mean_time=mt, clamped=clamped)
+    out = dict(counts=counts, tsum=tsum, mean_time=mt, clamped=clamped, source_counts=by_src)
     if with_hist:
         out["hist"] = hist
     return out
