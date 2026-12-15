@@ -243,10 +243,10 @@ def _cum_at(cum, edges, d):
 
 
 
-def _kernel(et, SB, n_slots, chunk, interpolation, with_hist):
+def _kernel(et, SB, n_slots, chunk, interpolation, with_hist, hist_sources=TABLES):
     """The jitted kernel of one table set and shape (cached on the table): rows, reference times, grid and the table
     arrays are arguments; the axes, strip constants and shapes are fixed."""
-    key = (SB, n_slots, chunk, interpolation, with_hist)
+    key = (SB, n_slots, chunk, interpolation, with_hist, tuple(hist_sources))
     if key in et._kernels:
         return et._kernels[key]
     from hepsimlib.expected.table import Steps
@@ -293,7 +293,7 @@ def _kernel(et, SB, n_slots, chunk, interpolation, with_hist):
                 counts = counts.at[slot].add(a)
                 tsum = tsum.at[slot].add(a * trel + w * y[:, 1])
                 clamped = clamped + jnp.sum(use & (y[:, 0] * base > 1.0))
-                if with_hist:
+                if with_hist and name in hist_sources:
                     resp = timed[name].expected(Steps(pos, w, t - grid_t0[slot], use))
                     F = _cum_at(resp.cum[:, 0, :], resp.delay_edges, grid_edges[None, :] - resp.times[:, None])
                     hist = hist.at[slot].add(jnp.diff(F, axis=1))
@@ -319,7 +319,7 @@ ROW_INPUTS = ("s", "d", "t0", "t1", "beta", "theta", "dev", "mu", "kdel", "avg",
 
 
 def expected_arrivals(et, rows, n_slots, *, t_ref=None, grid=None, interpolation="linear", chunk=DEFAULT_CHUNK,
-                      SB=None, arrays=None):
+                      SB=None, arrays=None, hist_sources=TABLES):
     """Expected arrivals of ``rows`` (module docstring) summed per slot. Returns a dict of device arrays:
 
     ``counts`` [n_slots] expected arrivals; ``mean_time`` [n_slots] their mean time (``t_ref`` where counts is 0);
@@ -331,7 +331,9 @@ def expected_arrivals(et, rows, n_slots, *, t_ref=None, grid=None, interpolation
     ``et``: :class:`ExpectedTable`; ``interpolation``: "nearest" (the exact sampled mean) or "linear" (module
     docstring); ``SB``: the substep capacity (static, a multiple of ``chunk``; default :func:`capacity` of the rows,
     which needs concrete ``nsub``); ``arrays``: table arrays to read instead of ``et.arrays`` (same structure, e.g.
-    traced for gradients in the table values). Floating row inputs may be traced (this function can be called inside
+    traced for gradients in the table values); ``hist_sources``: the sources the histogram holds (default all; the
+    time-resolved reads cost ``2^d x delay bins`` per substep, so a caller that needs only the time shape may take
+    the scintillation light alone and rescale). Floating row inputs may be traced (this function can be called inside
     ``jax.jit``/``jax.grad`` with concrete ``nsub`` and ``slot`` and a given ``SB``).
     """
     if interpolation not in INTERPOLATIONS:
@@ -339,6 +341,8 @@ def expected_arrivals(et, rows, n_slots, *, t_ref=None, grid=None, interpolation
     missing = {"s", "d", "t0", "t1", "beta", "theta", "dev", "avg", "nsub", "slot"} - set(rows)
     if missing:
         raise ValueError(f"rows lack {sorted(missing)}")
+    if set(hist_sources) - set(TABLES):
+        raise ValueError(f"hist_sources must be among {TABLES}")
     dtype = et.dtype
     SB = capacity(rows["nsub"], chunk) if SB is None else int(SB)
     if SB % chunk:
@@ -353,7 +357,7 @@ def expected_arrivals(et, rows, n_slots, *, t_ref=None, grid=None, interpolation
         g0, ge, with_hist = jnp.zeros(n_slots, dtype), jnp.zeros(2, dtype), False
     else:
         (g0, ge), with_hist = grid, True
-    fn = _kernel(et, SB, int(n_slots), int(chunk), interpolation, with_hist)
+    fn = _kernel(et, SB, int(n_slots), int(chunk), interpolation, with_hist, tuple(hist_sources))
     counts, tsum, hist, clamped = fn(r, t_ref, g0, ge, et.arrays if arrays is None else arrays)
     mt = as_float(jnp.asarray(t_ref), dtype) + jnp.where(counts > 0, tsum / jnp.where(counts > 0, counts, 1.0), 0.0)
     out = dict(counts=counts, tsum=tsum, mean_time=mt, clamped=clamped)

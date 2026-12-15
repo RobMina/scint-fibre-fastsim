@@ -33,13 +33,16 @@ def test_expected_per_substep_is_the_sampled_mean(avg, nsub):
 
 
 def test_expected_per_substep_keeps_the_rounding():
-    # 150 photons over 200 substeps: N / nsub ~ 0.75 +- 0.06 always rounds to 1, so the mean is ~1, not 0.75
-    assert float(EJ.expected_per_substep(jnp.asarray(150.0), 200)) == pytest.approx(1.0, abs=1e-6)
+    # 150 photons over 200 substeps: N / nsub ~ 0.75 +- 0.061 rounds to 1 unless below 0.5 (Phi(-4.08) = 2.2e-5), so
+    # the mean is 1 - 2.2e-5, not 0.75
+    assert float(EJ.expected_per_substep(jnp.asarray(150.0), 200)) == pytest.approx(1 - 2.25e-5, abs=1e-6)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_expected_per_substep_gradient(dtype):
-    for avg, nsub in ((4.0, 3), (35.0, 30), (900.0, 400), (5.0e4, 40)):
+    # near-staircase cases (sd of N / nsub well below 1) need a finite-difference step below float32's resolution
+    cases = ((4.0, 3), (35.0, 30), (900.0, 40), (5.0e4, 40)) + (((900.0, 400),) if dtype == "float64" else ())
+    for avg, nsub in cases:
         f = lambda a: EJ.expected_per_substep(a[0], nsub)  # noqa: E731
         check_gradient(f, np.array([avg]), dtype=dtype).assert_ok()
 
@@ -127,6 +130,7 @@ def test_nearest_expected_arrivals_are_the_sampled_mean(closure, dtype):
     assert int(out["clamped"]) == 0
 
 
+@pytest.mark.filterwarnings("error::FutureWarning")
 def test_float32_matches_float64(closure):
     L, rows, nslots, _, _ = closure
     o64 = EJ.expected_arrivals(EJ.ExpectedTable(L, "float64"), rows, nslots, interpolation="linear", chunk=1 << 12)
