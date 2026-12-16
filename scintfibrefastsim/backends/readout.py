@@ -8,7 +8,8 @@ Input: hits ``(chan, time, charge)`` of any photosensor (charge in any unit, e.g
   ``paralysable=True`` each lost hit extends the dead period to at least ``t_hit + dead_time`` (the channel comes
   back only after a quiet ``dead_time``); with ``paralysable=False`` (non-paralysable) the dead period is fixed.
   ``dead_time = 0`` gives back-to-back windows;
-* the first hit at or after the end of the dead period opens the next record;
+* the first hit at or after the end of the dead period opens the next record (a hit exactly at ``t0 + window`` is
+  lost when ``dead_time > 0``; with ``window = 0`` every hit opens its own record or is lost, even at equal times);
 * a record is **above threshold** if its summed charge is ``>= threshold``; with ``zero_suppress=True`` only records
   above threshold are returned.
 
@@ -136,9 +137,8 @@ def expected_rates(rate, cfg: ReadoutConfig):
     xp = _xp(rate)
     r, W, D = rate, cfg.window, cfg.dead_time
     if cfg.paralysable:
-        e = xp.exp(r * D)
-        hits_per_cycle = r * W + e
-        lost = e - 1.0
+        lost = xp.expm1(r * D)                           # exp(r D) - 1 without cancellation at small r D
+        hits_per_cycle = r * W + 1.0 + lost
     else:
         hits_per_cycle = 1.0 + r * (W + D)
         lost = r * D

@@ -89,6 +89,21 @@ def test_first_photon_time_limits():
                         rel_tol=1e-12)
     ts = S.first_photon_time(np.array([1.0, 2.0, 5.0, 20.0, 300.0]), np.zeros(5), t0, 0.0, P)
     assert np.all(np.diff(ts) < 0)
+    assert np.isnan(S.first_photon_time(-1.0, 3.0, t0, t0, P)) and np.isnan(S.first_photon_time(3.0, -1.0, t0, t0, P))
+
+
+def test_first_photon_time_below_one_photon():
+    """The integration range stretches as 1 / n: tau / n with tau_wls = 0, and the one-photon mean scaled."""
+    t0, p0 = 7.0, P._replace(tau_wls=0.0)
+    for n in (0.01, 0.1, 0.5):
+        assert math.isclose(S.first_photon_time(n, 0.0, t0, 0.0, p0), t0 + P.tau_scint / n, rel_tol=T_RTOL_LIMIT)
+        assert math.isclose(S.first_photon_time(0.0, n, 0.0, t0, p0), t0 + P.tau_scint / n, rel_tol=T_RTOL_LIMIT)
+    # few photons on the early path, many on a later one: the early path's count sets the range. Exact:
+    # tau / n_s (1 - e^-a) + e^-a tau / (n_s + n_l), a = n_s gap / tau (the kink at the gap limits the quadrature)
+    n_s, n_l, gap = 0.05, 50.0, 50.0
+    a = n_s * gap / P.tau_scint
+    exact = t0 + P.tau_scint / n_s * (1 - math.exp(-a)) + math.exp(-a) * P.tau_scint / (n_s + n_l)
+    assert math.isclose(S.first_photon_time(n_s, n_l, t0, t0 + gap, p0), exact, rel_tol=2e-3)
 
 
 def test_first_photon_time_against_sampling():
@@ -131,6 +146,13 @@ def test_first_photon_time_jax_matches_numpy(dtype):
         assert got.dtype == np.dtype(dtype)
         assert np.allclose(got.astype(float), ref, rtol=T_RTOL[dtype], atol=0)
     assert np.isnan(np.asarray(SJ.first_photon_time(0.0, 0.0, 1.0, 1.0, P, dtype=dtype)))
+    assert np.isnan(np.asarray(SJ.first_photon_time(-1.0, 2.0, 1.0, 1.0, P, dtype=dtype)))
+    # below one photon, and decay times just apart (the float32 device code switches to the equal-tau form)
+    small = rng.uniform(0.01, 1.0, n)
+    for p in (P, P._replace(tau_wls=0.0), P._replace(tau_wls=P.tau_scint * (1 + 1e-5))):
+        ref = S.first_photon_time(small, np.zeros(n), t_s, t_l, p)
+        got = np.asarray(SJ.first_photon_time(small, np.zeros(n), t_s, t_l, p, dtype=dtype))
+        assert np.allclose(got.astype(float), ref, rtol=T_RTOL[dtype], atol=0)
 
 
 def test_jax_is_differentiable_in_the_parameters():

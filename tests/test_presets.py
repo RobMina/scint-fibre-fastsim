@@ -90,6 +90,16 @@ def test_implicit_mu2e_defaults_warn_and_name_the_preset(cls, preset):
         cls(**{first: _fields(getattr(presets, preset))[first]})
 
 
+@pytest.mark.parametrize("preset", ["MU2E_CRV_SIPM", "MU2E_CRV_FRONTEND"])
+def test_copy_and_pickle_do_not_warn(preset):
+    import copy
+    import pickle
+    p = getattr(presets, preset)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert copy.copy(p) == copy.deepcopy(p) == pickle.loads(pickle.dumps(p)) == p
+
+
 @pytest.mark.parametrize("cls,preset", [(sipm_pixel.SiPMConfig, "MU2E_CRV_SIPM"),
                                         (waveform.FrontEndConfig, "MU2E_CRV_FRONTEND")])
 def test_named_or_full_construction_does_not_warn(cls, preset):

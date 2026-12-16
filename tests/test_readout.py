@@ -44,6 +44,23 @@ def test_zero_dead_time_gives_back_to_back_windows():
         assert not out["hit_lost"].any()
 
 
+@pytest.mark.parametrize("paralysable", [False, True])
+def test_hits_exactly_on_the_window_and_dead_time_edges(paralysable):
+    cfg = R.ReadoutConfig(window=120.0, dead_time=100.0, threshold=0.0, paralysable=paralysable)
+    times = np.array([0.0, 119.0, 120.0, 220.0])             # merged; at t0+W: lost; at t0+W+D: opens
+    outs = [R.readout(np.zeros(4, np.int64), times, np.ones(4), cfg)]
+    try:
+        from scintfibrefastsim.backends import readout_jax as RJ
+        outs.append(RJ.compact(RJ.readout(np.zeros(4, np.int64), times, np.ones(4), cfg)))
+    except ImportError:
+        pass
+    for out in outs:
+        assert out["time"].tolist() == [0.0, 220.0] and out["n_hits"].tolist() == [2, 1]
+        assert out["hit_lost"].tolist() == [False, False, True, False]
+    zero = R.readout(np.zeros(3, np.int64), [5.0, 5.0, 5.0], np.ones(3), R.ReadoutConfig(0.0, 0.0, 0.0))
+    assert zero["n_hits"].tolist() == [1, 1, 1]               # window 0: equal times are separate records
+
+
 def test_threshold_and_zero_suppression():
     cfg = R.ReadoutConfig(window=60.0, dead_time=0.0, threshold=10.0)
     out = _one_channel(cfg)                                   # records 0+50 (3), 130 (4), 200 (8), 260 (16), 400 (32)

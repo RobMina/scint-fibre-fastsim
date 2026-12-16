@@ -6,7 +6,10 @@
     "A": "scint-fibre-fastsim ce0429d0 (main before this change), mu2e-fastsim main",
     "B": "scint-fibre-fastsim at this change, mu2e-fastsim at the companion branch that switches to presets.MU2E_CRV_*"
   },
-  "dtypes": ["float32", "float64"],
+  "dtypes": [
+    "float32",
+    "float64"
+  ],
   "parity_mu2e": {
     "runs": [
       "mu2e-fastsim CRV tests (crv/tests) and the mixing CRV device test (tests/test_mixing_device_crv.py), at A and at B",
@@ -35,5 +38,12 @@
     },
     "arrivals_one_fibre": "NumPy sampler vs JAX twin on a one-central-fibre table, >= 1e5 photons each: two-sample chi^2 p >= 0.001 on the arrival-time histogram (1 ns bins) and on the fibre-end (channel) histogram, both dtypes; a one-fibre table samples bit-identically to the same table with two coincident fibres; two-fibre tables keep their constants"
   },
-  "on_failure": "any parity difference blocks the merge and is diagnosed, not accepted; no criterion is changed after a run without recording the amendment here first"
+  "on_failure": "any parity difference blocks the merge and is diagnosed, not accepted; no criterion is changed after a run without recording the amendment here first",
+  "amendments": [
+    {
+      "date": "2026-12-16",
+      "after": "first CI run of this change (code fix, criteria unchanged)",
+      "change": "readout.expected_rates (paralysable) uses expm1 for exp(r D) - 1, which cancelled in float32 at small r D and failed the float32 NumPy-vs-JAX expected_rates check; strip.first_photon_time stretches its integration range by 1 / min(1, n_first) so counts below one photon keep the exp(-TAIL) tail bound, and negative counts give NaN; float32 device code treats decay times within 1e-3 (relative) as equal. Added checks under the same tolerances: tau_wls = 0 limit t + tau_scint / N for N in {0.01, 0.1, 0.5} (1e-9), NumPy vs JAX below one photon and for decay times 1e-5 apart, readout hits exactly at t0 + window and t0 + window + dead_time, copy and pickle of the presets without warnings."
+    }
+  ]
 }

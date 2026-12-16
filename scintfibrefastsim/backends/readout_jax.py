@@ -75,7 +75,8 @@ def _readout(chan, time, charge, window, dead_time, threshold, paralysable, zero
 
 def readout(chan, time, charge, cfg: ReadoutConfig, dtype=F64):
     """Device readout of hits (``readout.readout`` arguments): a dict of device arrays of the input length; per-record
-    fields are valid where ``valid`` (in record order, a prefix of the records with the kept ones in order)."""
+    fields are valid where ``valid`` (record order; with zero suppression the suppressed records leave gaps, so take
+    the valid entries, e.g. with :func:`compact`)."""
     dtype = _ref._check_dtype(dtype)
     chan = jnp.asarray(np.asarray(chan, np.int64))
     if chan.shape[0] == 0:
