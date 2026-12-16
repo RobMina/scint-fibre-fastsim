@@ -34,6 +34,7 @@ import jax
 import jax.numpy as jnp
 
 from .._device import as_float, check_dtype, host, to_device
+from ..draws_jax import stable_binomial  # noqa: F401  (kernel A's binomial="stable"; re-exported)
 from .arrivals import COUNTS, ORDER, ROW_KEYS, STRIP_CONSTANTS, TABLES, strip_constants  # noqa: F401
 
 jax.config.update("jax_enable_x64", True)
@@ -102,23 +103,6 @@ def _flat(b, nb, names):
         out = out * nb[k] + b[k]
         ok &= b[k] >= 0
     return out, ok
-
-
-def stable_binomial(key, n, p, dtype=F64):
-    """Binomial(n, p) draws of ``n`` and ``p`` (broadcast together), each element from its own key
-    (``jax.random.split(key, size)``, prefix-stable with ``jax_threefry_partitionable``, the JAX default) with
-    ``jax.random.binomial`` under ``vmap``: a vmapped rejection loop stops updating an element once it is accepted, so
-    every element keeps its first acceptance and its draw depends only on the key, its flat position and its (n, p),
-    not on the array's size or the other elements. Same law as ``jax.random.binomial``; a different random stream."""
-    dtype = check_dtype(dtype)
-    if not jax.config.jax_threefry_partitionable:
-        raise RuntimeError("stable_binomial needs jax_threefry_partitionable (prefix-stable key splits)")
-    n, p = jnp.broadcast_arrays(as_float(jnp.asarray(n), dtype), as_float(jnp.asarray(p), dtype))
-    if n.size == 0:
-        return jnp.zeros(n.shape, dtype)
-    keys = jax.random.split(key, n.size)
-    draw = jax.vmap(lambda k, a, b: jax.random.binomial(k, a, b, dtype=dtype))
-    return draw(keys, n.ravel(), p.ravel()).reshape(n.shape)
 
 
 @partial(jax.jit, static_argnames=("SB", "nb", "const", "offsets", "order", "dtype", "binomial"))

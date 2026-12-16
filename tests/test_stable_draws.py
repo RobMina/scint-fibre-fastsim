@@ -1,5 +1,5 @@
-"""stable_binomial and kernel A's binomial="stable" (opt-in): draws that do not depend on the array (buffer) size, with
-the binomial law, in float32 and float64; the default ("jax") is unchanged."""
+"""draws_jax (opt-in): stable_binomial (also kernel A's binomial="stable") and stable_poisson give draws that do not
+depend on the array (buffer) size, with the right law, in float32 and float64; the defaults ("jax") are unchanged."""
 from __future__ import annotations
 
 import numpy as np
@@ -118,3 +118,56 @@ def test_kernel_a_stable_binomial_does_not_depend_on_the_substep_buffer(dtype):
     assert abs(default[0][:S].sum() / tight[0].sum() - 1) < 5 / np.sqrt(tight[0].sum())       # the same law
     with pytest.raises(ValueError, match="binomial"):
         run(S, binomial="numpy")
+
+
+# stable_poisson (draws_jax): the same properties for Poisson counts.
+
+from scintfibrefastsim import draws_jax as DJ  # noqa: E402
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_stable_poisson_does_not_depend_on_the_array_size(dtype):
+    rng = np.random.default_rng(1)
+    lam = np.r_[rng.uniform(0, 10, 2048), rng.uniform(10, 400, 2048)][rng.permutation(4096)]   # Knuth and rejection
+    key = jax.random.key(13)
+    full = np.asarray(DJ.stable_poisson(key, lam, dtype))
+    assert full.dtype == np.int64 and full.min() >= 0
+    for m in (1, 7, 300, 2048):
+        assert np.array_equal(np.asarray(DJ.stable_poisson(key, lam[:m], dtype)), full[:m]), m
+    pad = np.asarray(DJ.stable_poisson(key, np.r_[lam[:300], np.zeros(5000)], dtype))
+    assert np.array_equal(pad[:300], full[:300]) and not pad[300:].any()
+    grid = np.asarray(DJ.stable_poisson(key, lam[:300].reshape(100, 3), dtype))
+    assert np.array_equal(grid.ravel(), full[:300])
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_jax_poisson_depends_on_the_array_size(dtype):
+    """Why stable_poisson exists: jax.random.poisson's rejection loop (lam >= 10) keeps each element's last
+    acceptance and runs until every element is accepted."""
+    lam = np.full(20000, 50.0, dtype)
+    key = jax.random.key(3)
+    full = np.asarray(jax.random.poisson(key, lam))
+    small = np.asarray(jax.random.poisson(key, lam[:10]))
+    assert not np.array_equal(small, full[:10])
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("lam", [0.3, 4.0, 10.0, 250.0])
+def test_stable_poisson_has_the_poisson_law(dtype, lam):
+    N = 200000
+    x = np.asarray(DJ.stable_poisson(jax.random.key(1), np.full(N, lam), dtype), np.float64)
+    y = np.asarray(jax.random.poisson(jax.random.key(2), np.full(N, lam, dtype)), np.float64)
+    for v in (x, y):
+        assert v.min() >= 0 and abs(v.mean() - lam) < 5 * np.sqrt(lam / N)
+        assert abs(v.var() / lam - 1) < 6 * np.sqrt((2 + 1 / lam) / N)
+    assert abs(x.mean() - y.mean()) < 5 * np.sqrt(2 * lam / N)
+    p0 = np.exp(-lam)
+    if p0 > 1e-3:
+        assert abs((x == 0).mean() - p0) < 5 * np.sqrt(p0 * (1 - p0) / N)
+
+
+def test_stable_draws_empty_and_refusals():
+    assert DJ.stable_poisson(jax.random.key(0), np.zeros((0, 2))).shape == (0, 2)
+    assert DJ.stable_binomial is AJ.stable_binomial
+    with pytest.raises(ValueError):
+        DJ.stable_poisson(jax.random.key(0), np.ones(3), "float16")
