@@ -44,6 +44,11 @@
       "date": "2026-12-16",
       "after": "first CI run of this change (code fix, criteria unchanged)",
       "change": "readout.expected_rates (paralysable) uses expm1 for exp(r D) - 1, which cancelled in float32 at small r D and failed the float32 NumPy-vs-JAX expected_rates check; strip.first_photon_time stretches its integration range by 1 / min(1, n_first) so counts below one photon keep the exp(-TAIL) tail bound, and negative counts give NaN; float32 device code treats decay times within 1e-3 (relative) as equal. Added checks under the same tolerances: tau_wls = 0 limit t + tau_scint / N for N in {0.01, 0.1, 0.5} (1e-9), NumPy vs JAX below one photon and for decay times 1e-5 apart, readout hits exactly at t0 + window and t0 + window + dead_time, copy and pickle of the presets without warnings."
+    },
+    {
+      "date": "2026-12-16",
+      "after": "second CI run (code fix, criteria unchanged)",
+      "change": "first_photon_survival computes exp(n log S) with an underflow-free log of the delay survival (log_delay_survival); S ** n cut the tail off at 0 where S underflowed (beyond about 745 decay lengths), which the stretched range below one photon reaches."
     }
   ]
 }

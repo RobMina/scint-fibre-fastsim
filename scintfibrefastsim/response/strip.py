@@ -97,9 +97,29 @@ def delay_survival(x, p: StripParams):
     return np.where(x > 0, (hi * e_hi - lo * e_lo) / (hi - lo), 1.0)
 
 
+def log_delay_survival(x, p: StripParams):
+    """``log P(X > x)`` (0 for x <= 0), without underflow at large ``x``: for ``hi > lo > 0``,
+    ``-x / hi + log1p(-lo expm1(-x (1/lo - 1/hi)) / (hi - lo))``; Erlang-2 ``log1p(x / tau) - x / tau``."""
+    a, b = p.tau_scint, p.tau_wls
+    xc = np.maximum(x, 0.0)
+    hi, lo = max(a, b), min(a, b)
+    if hi <= 0.0:
+        return np.where(x > 0, -np.inf, 0.0)
+    if hi - lo <= EQUAL_TAU * hi:
+        tau = 0.5 * (a + b)
+        return np.where(x > 0, np.log1p(xc / tau) - xc / tau, 0.0)
+    if lo <= 0.0:
+        return np.where(x > 0, -xc / hi, 0.0)
+    k = 1.0 / lo - 1.0 / hi
+    return np.where(x > 0, -xc / hi + np.log1p(-lo * np.expm1(-xc * k) / (hi - lo)), 0.0)
+
+
 def first_photon_survival(t, n_short, n_long, t_short, t_long, p: StripParams):
-    """P(first arrival > t) for ``n_short`` / ``n_long`` photons starting at ``t_short`` / ``t_long``."""
-    return delay_survival(t - t_short, p) ** n_short * delay_survival(t - t_long, p) ** n_long
+    """P(first arrival > t) for ``n_short`` / ``n_long`` photons starting at ``t_short`` / ``t_long``, as
+    ``exp(n_short log S + n_long log S)`` (no ``0 ** n`` cut-off where ``S`` underflows)."""
+    ls = np.where(n_short > 0, n_short * log_delay_survival(t - t_short, p), 0.0)
+    ll = np.where(n_long > 0, n_long * log_delay_survival(t - t_long, p), 0.0)
+    return np.exp(ls + ll)
 
 
 def unit_grid(n_grid: int = N_GRID):

@@ -64,6 +64,24 @@ def delay_survival(x, p: StripParams):
     return jnp.where(x > 0, s, 1.0)
 
 
+def log_delay_survival(x, p: StripParams):
+    """``strip.log_delay_survival`` (inputs already in the device dtype; branch inputs kept finite for gradients)."""
+    a, b = p.tau_scint, p.tau_wls
+    hi, lo = jnp.maximum(a, b), jnp.minimum(a, b)
+    xc = jnp.maximum(x, 0.0)
+    tau = 0.5 * (a + b)
+    erlang = jnp.log1p(_safe_div(xc, tau)) - _safe_div(xc, tau)
+    lo_ok = lo > 0
+    lo_s = jnp.where(lo_ok, lo, hi)
+    gap = jnp.where(lo_ok, hi - lo, 1.0)
+    k = _safe_div(1.0, lo_s) - _safe_div(1.0, hi)
+    hypo = -_safe_div(xc, hi) + jnp.log1p(_safe_div(-lo_s * jnp.expm1(-xc * k), gap))
+    eq = EQUAL_TAU_F32 if jnp.result_type(x) == jnp.float32 else EQUAL_TAU
+    s = jnp.where(hi - lo <= eq * hi, erlang, jnp.where(lo_ok, hypo, -_safe_div(xc, hi)))
+    s = jnp.where(hi <= 0, -jnp.inf, s)
+    return jnp.where(x > 0, s, 0.0)
+
+
 def quadrature(p: StripParams, n_grid: int, dtype):
     """``strip.quadrature`` in ``dtype`` (the parameters may be traced)."""
     x, w = unit_grid(n_grid)
@@ -85,7 +103,8 @@ def first_photon_time(n_short, n_long, t_short, t_long, p: StripParams, n_grid: 
     tiny = jnp.finfo(dtype).tiny
     u_max = TAIL * (p.tau_scint + p.tau_wls) / jnp.clip(n_first, tiny, 1.0)
     t = t0[..., None] + u_max[..., None] * jnp.asarray(x, dtype)
-    sv = delay_survival(t - t_short[..., None], p) ** n_short[..., None] * \
-        delay_survival(t - t_long[..., None], p) ** n_long[..., None]
+    ns, nl = n_short[..., None], n_long[..., None]
+    sv = jnp.exp(jnp.where(ns > 0, ns * log_delay_survival(t - t_short[..., None], p), 0.0) +
+                 jnp.where(nl > 0, nl * log_delay_survival(t - t_long[..., None], p), 0.0))
     out = jnp.where(p.tau_scint + p.tau_wls > 0, t0 + u_max * (sv * jnp.asarray(w, dtype)).sum(-1), t0)
     return jnp.where(valid, out, jnp.nan)
