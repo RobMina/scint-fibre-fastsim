@@ -1,12 +1,12 @@
 """Opt-in samplers whose draws do not depend on the array's size (JAX).
 
 ``jax.random.binomial`` and ``jax.random.poisson`` called on a whole array run a rejection loop (BTRS for the binomial
-where n p > 10; transformed rejection for the Poisson where lam >= 10) until every element of the array is accepted,
-and keep each element's *last* acceptance: an element accepted early is redrawn while other elements still run. The
-lanes below those thresholds (inversion, Knuth) also feed placeholder entries into the rejection loop. So the draw of
-an element depends on the array's size and on the other elements, padding included: a larger (padded) buffer changes
-the draws of the same elements. (Seen with jax 0.11.2, the version mu2e-fastsim pins, for both samplers; with jax
-0.12.1 the binomial still depends on the size and the Poisson tested here does not.)
+where n min(p, 1 - p) > 10; transformed rejection for the Poisson where lam >= 10) until every element of the array is
+accepted, and keep each element's *last* acceptance: an element accepted early is redrawn while other elements still
+run. The lanes below those thresholds (inversion, Knuth) also feed placeholder entries into the rejection loop. So the
+draw of an element changes whenever the array's size or any other element changes, padding included. The binomial
+does this in jax 0.11.2 (the version mu2e-fastsim pins) and 0.12.1; the Poisson up to jax 0.12.0 (jax 0.12.1 keeps
+the first acceptance in its Poisson rejection loop).
 
 ``stable_binomial`` and ``stable_poisson`` draw each element from its own key (``jax.random.split(key, size)``,
 prefix-stable with ``jax_threefry_partitionable``, the JAX default) with the JAX sampler under ``vmap``: a vmapped
@@ -31,7 +31,7 @@ F64 = np.dtype("float64")
 
 
 def _keys(key, size):
-    if not jax.config.jax_threefry_partitionable:
+    if not getattr(jax.config, "jax_threefry_partitionable", True):
         raise RuntimeError("stable draws need jax_threefry_partitionable (prefix-stable key splits)")
     return jax.random.split(key, size)
 
@@ -48,8 +48,10 @@ def stable_binomial(key, n, p, dtype=F64):
 
 
 def stable_poisson(key, lam, dtype=F64):
-    """Poisson(lam) counts (int64) of ``lam`` taken in ``dtype``; an element's draw depends only on the key, its flat
-    position and its lam (module docstring). Same law as ``jax.random.poisson``, another stream."""
+    """Poisson(lam) counts (int64); an element's draw depends only on the key, its flat position and its lam (module
+    docstring). Same law as ``jax.random.poisson``, another stream. ``jax.random.poisson`` (exact) computes in
+    float32 whatever the input float (it casts lam), so ``dtype`` only sets the input cast: float32 and float64 give the
+    same draws, and lam above 2**24 loses resolution."""
     dtype = check_dtype(dtype)
     lam = as_float(jnp.asarray(lam), dtype)
     if lam.size == 0:

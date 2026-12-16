@@ -13,12 +13,13 @@ source). On the device, per chunk of rows padded to a power-of-two bucket:
 Tables with a nonzero fibre decay time are refused (the twin has no emission draw).
 
 Draws: kernel A's Binomial(n, p) is ``jax.random.binomial`` by default (``binomial="jax"``). That sampler's draws
-depend on the array's size: its rejection loop (BTRS, used where n p > 10) runs until every element of the array is
-accepted and keeps each element's last acceptance, so an element accepted early is redrawn while others still run,
-and a larger substep buffer SB (more padding) changes the draws of the same substeps. ``binomial="stable"``
-(opt-in, a different random stream with the same law) draws each element with its own key under ``vmap``, which
-keeps the first acceptance: a substep's arrivals depend only on the key, its position and its (n, p), not on SB
-(``stable_binomial``). Kernel B's delay draws are uniforms and never depend on the buffer size.
+depend on the array's size and contents: its rejection loop (BTRS, used where n min(p, 1 - p) > 10) runs until every
+element of the array is accepted and keeps each element's last acceptance, so an element accepted early is redrawn
+while others still run, and a larger substep buffer SB (more padding) changes the draws of the same substeps.
+``binomial="stable"`` (opt-in, a different random stream with the same law; every driver takes it) draws each element
+with its own key under ``vmap``, which keeps the first acceptance: a substep's arrivals depend only on the key, its
+position and its (n, p), not on SB (``draws_jax.stable_binomial``). Kernel B's delay draws are uniforms, which do
+not depend on the buffer size with ``jax_threefry_partitionable`` (the JAX default).
 
 Precision: ``DeviceTable(L, dtype)`` holds the table in the device float, and every kernel takes ``dtype``
 (float32 or float64, static) for its floating creators, samplers and inputs (``scintfibrefastsim._device``). No
@@ -182,7 +183,7 @@ def pad_rows(rows, a, b, RB, dtype):
     return chunk
 
 
-def substep_photons(dt, rows, key, max_sub=1 << 22):
+def substep_photons(dt, rows, key, max_sub=1 << 22, binomial="jax"):
     """JAX equivalent of arrivals.substep_photons(L, rows, rng): (step, chan, time) host arrays (time float64)."""
     dtype = dt.dtype
     nsub = rows["nsub"]
@@ -197,7 +198,7 @@ def substep_photons(dt, rows, key, max_sub=1 << 22):
         SB = bucket(int(nsub[a:b].sum()))
         key, ka, kb = jax.random.split(key, 3)
         narr, gbin, t, ri = kernel_a(chunk, ka, dt.edges, dt.prob, SB, dt.nb, dt.const, dt.offsets, dt.order,
-                                     dtype=dtype)
+                                     dtype=dtype, binomial=binomial)
         total = int(narr.sum())
         if total == 0:
             continue
@@ -214,12 +215,12 @@ def substep_photons(dt, rows, key, max_sub=1 << 22):
 ARRIVAL_SAFETY = 1.25  # kernel-B buffer = 1.25 x expected arrivals + 8 sigma + 4096; overflow flagged
 
 
-@partial(jax.jit, static_argnames=("SB", "AB", "nb", "const", "offsets", "order", "dtype"))
+@partial(jax.jit, static_argnames=("SB", "AB", "nb", "const", "offsets", "order", "dtype", "binomial"))
 def photons_device(chunk, step, chan, key, edges, prob, cum, dsum, SB, AB, nb, const, offsets,
-                   order=_static_order(ORDER), dtype=F64):
+                   order=_static_order(ORDER), dtype=F64, binomial="jax"):
     """Kernels A and B in one call with a static arrival buffer: (step, channel, time, valid, overflow) on device."""
     ka, kb = jax.random.split(key)
-    narr, gbin, t, ri = kernel_a(chunk, ka, edges, prob, SB, nb, const, offsets, order, dtype=dtype)
+    narr, gbin, t, ri = kernel_a(chunk, ka, edges, prob, SB, nb, const, offsets, order, dtype=dtype, binomial=binomial)
     tt, rr, valid = kernel_b(narr, gbin, t, ri, kb, cum, dsum, AB, dtype=dtype)
     return step[rr], chan[rr], tt, valid, narr.sum() > AB
 
@@ -230,17 +231,17 @@ def _take_rows(step, chan, rr, narr, AB):
 
 
 def photons_device_split(chunk, step, chan, key, edges, prob, cum, dsum, SB, AB, nb, const, offsets,
-                         order=_static_order(ORDER), dtype=F64):
+                         order=_static_order(ORDER), dtype=F64, binomial="jax"):
     """photons_device as two compiled kernels (no cross-kernel fusion, e.g. for compilers that reject the fused
     kernel); same keys, so the same photons."""
     ka, kb = jax.random.split(key)
-    narr, gbin, t, ri = kernel_a(chunk, ka, edges, prob, SB, nb, const, offsets, order, dtype=dtype)
+    narr, gbin, t, ri = kernel_a(chunk, ka, edges, prob, SB, nb, const, offsets, order, dtype=dtype, binomial=binomial)
     tt, rr, valid = kernel_b(narr, gbin, t, ri, kb, cum, dsum, AB, dtype=dtype)
     s, c, over = _take_rows(step, chan, rr, narr, AB)
     return s, c, tt, valid, over
 
 
-def device_photons(dt, rows, key, row_step_offset=0, split=False):
+def device_photons(dt, rows, key, row_step_offset=0, split=False, binomial="jax"):
     """Photons of one block of rows, left on the device. The arrival buffer comes from the expected count (rows'
     photon numbers x mean arrival probability), not from a host sync. Returns dict of device arrays + overflow flag."""
     dtype = dt.dtype
@@ -257,5 +258,5 @@ def device_photons(dt, rows, key, row_step_offset=0, split=False):
     chan = jnp.asarray(np.pad(rows["chan"], (0, pad)))
     fn = photons_device_split if split else photons_device
     s, c, t, v, over = fn(chunk, step, chan, key, dt.edges, dt.prob, dt.cum, dt.dsum, SB, AB, dt.nb, dt.const,
-                          dt.offsets, dt.order, dtype=dtype)
+                          dt.offsets, dt.order, dtype=dtype, binomial=binomial)
     return {"step": s, "chan": c, "time": t, "valid": v, "overflow": over}

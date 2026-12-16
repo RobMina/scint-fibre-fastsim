@@ -122,6 +122,27 @@ def test_kernel_a_stable_binomial_does_not_depend_on_the_substep_buffer(dtype):
         run(S, binomial="numpy")
 
 
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_photon_drivers_take_the_binomial_switch(dtype):
+    """device_photons (fused and split) forward binomial="stable" to kernel A: fused and split give the same photons,
+    other draws than the default, the same law."""
+    rng = np.random.default_rng(6)
+    dt = AJ.DeviceTable(_table(rng), dtype)
+    rows = _rows(rng, 64)
+    key = jax.random.PRNGKey(4)
+    fused = AJ.device_photons(dt, rows, key, binomial="stable")
+    split = AJ.device_photons(dt, rows, key, split=True, binomial="stable")
+    default = AJ.device_photons(dt, rows, key)
+    assert not any(bool(x["overflow"]) for x in (fused, split, default))
+    for k in ("step", "chan", "valid"):
+        assert np.array_equal(np.asarray(fused[k]), np.asarray(split[k])), k
+    nf, nd = int(np.asarray(fused["valid"]).sum()), int(np.asarray(default["valid"]).sum())
+    assert not (nf == nd and np.array_equal(np.asarray(fused["chan"]), np.asarray(default["chan"])))
+    assert abs(nf / nd - 1) < 5 * np.sqrt(2 / nd)
+    _, _, ts = AJ.substep_photons(dt, rows, key, binomial="stable")
+    assert abs(len(ts) / nd - 1) < 5 * np.sqrt(2 / nd)
+
 # stable_poisson (draws_jax): the same properties for Poisson counts.
 
 from scintfibrefastsim import draws_jax as DJ  # noqa: E402
@@ -129,6 +150,7 @@ from scintfibrefastsim import draws_jax as DJ  # noqa: E402
 
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_stable_poisson_does_not_depend_on_the_array_size(dtype):
+    # dtype is the input cast only: jax.random.poisson computes in float32 (stable_poisson docstring)
     rng = np.random.default_rng(1)
     lam = np.r_[rng.uniform(0, 10, 2048), rng.uniform(10, 400, 2048)][rng.permutation(4096)]   # Knuth and rejection
     key = jax.random.key(13)
