@@ -21,9 +21,11 @@ that has one, then its cross-talk cascade breadth-first (a pixel hit m times in 
 rest). Pixel state is a dense ``[SiPMs, npix, npix]`` array of last-discharge times, chunked over SiPMs, with
 ``npix = max(n_pixels_x, n_pixels_y) + 1`` (room for the ``lrint`` id ``n_pixels``).
 
-Every number is configuration. The defaults are the Mu2e CRV values of the public Mu2e/Offline ``CRVResponse``
-module (``MakeCrvSiPMCharges`` + ``CrvSiPMChargeGenerator``), which this code ports (see NOTICE). The JAX twin is
-``sipm_pixel_jax``.
+Every number is configuration. The field defaults are still the Mu2e CRV values of the public Mu2e/Offline
+``CRVResponse`` module (``MakeCrvSiPMCharges`` + ``CrvSiPMChargeGenerator``), which this code ports (see NOTICE);
+they are deprecated: start from a preset (``scintfibrefastsim.presets.MU2E_CRV_SIPM`` holds the same values) with
+``dataclasses.replace``. Leaving an experiment-valued field to its default warns (``DeprecationWarning``) for one
+release; the next release makes those fields required. The JAX twin is ``sipm_pixel_jax``.
 """
 from __future__ import annotations
 
@@ -31,14 +33,23 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .._defaults import warn_implicit_defaults
+
 PIXEL_IDS = ("lrint", "truncate")
 
+# Fields whose defaults are Mu2e CRV values (required from the next release). The thermal rate and the trap
+# probabilities default to 0 (off) and stay optional.
+MU2E_DEFAULT_FIELDS = ("n_pixels_x", "n_pixels_y", "overvoltage", "time_constant", "capacitance", "p1", "p2",
+                       "cross_talk", "trap0_lifetime", "trap1_lifetime", "inactive", "pixel_id")
 
+
+@warn_implicit_defaults("scintfibrefastsim.presets.MU2E_CRV_SIPM", MU2E_DEFAULT_FIELDS)
 @dataclass
 class SiPMConfig:
     """SiPM pixel-model parameters: pixel grid, overvoltage [V], recovery time constant [ns], pixel capacitance [F],
     firing-probability curve ``p1 (1 - exp(-v / p2))``, cross-talk probability, thermal rate [1/ns], trap
-    probabilities and lifetimes [ns], dead pixels and the photon-map pixel-id rule (``PIXEL_IDS``)."""
+    probabilities and lifetimes [ns], dead pixels and the photon-map pixel-id rule (``PIXEL_IDS``). The defaults
+    (Mu2e CRV) are deprecated: start from ``presets.MU2E_CRV_SIPM``."""
     n_pixels_x: int = 40
     n_pixels_y: int = 40
     overvoltage: float = 3.0

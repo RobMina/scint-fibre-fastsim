@@ -61,7 +61,7 @@ import jax.numpy as jnp
 from jax.scipy.special import gammaln, ndtr
 
 from .._device import as_float, check_dtype
-from .arrivals import ORDER, STRIP_CONSTANTS, TABLES
+from .arrivals import ORDER, STRIP_CONSTANTS, TABLES, strip_constants  # noqa: F401
 
 jax.config.update("jax_enable_x64", True)
 
@@ -151,7 +151,7 @@ class ExpectedTable:
         self.dtype = dtype = check_dtype(dtype)
         self.L = L
         self.order = {k: tuple(order[k]) for k in TABLES}
-        self.const = tuple(float(getattr(L, k)) for k in STRIP_CONSTANTS)
+        self.const = strip_constants(L)
         self.timed, self.mean = {}, {}
         for name in TABLES:
             T = L.tables[name]

@@ -1,5 +1,9 @@
 """Mu2e CRV SiPM backend over the pixel model of ``sipm_pixel`` (moved here from ``crvfastsim.response.sipm``).
 
+The configuration defaults to the named preset ``presets.MU2E_CRV_SIPM`` (a copy). The crvfastsim binders
+(``bind_crvfastsim_sipm``, ``bind_crvfastsim_sipm_synthetic``) are deprecated: they move to the experiment layer
+(``crvfastsim.response.sipm`` in mu2e-fastsim) and are removed here in the next release.
+
 By default ``detect`` runs ``sipm_pixel.simulate`` with a photon map you pass; an injected ``simulate`` with the same
 signature (for example a mu2e-fastsim build of it) still works.
 
@@ -11,6 +15,8 @@ injected ``simulate`` (stock MakeCrvSiPMCharges) already draws per-pixel firing.
 
 from __future__ import annotations
 
+import dataclasses
+import warnings
 from typing import Any, Callable
 
 import numpy as np
@@ -32,7 +38,7 @@ class Mu2eSiPMBackend:
     Construct with a ``photon_map`` (``[nx, ny]`` weights; ``uniform_photon_map()`` for a flat one) to run
     ``sipm_pixel.simulate``, or inject another ``simulate`` with that signature.
 
-    ``config`` must be a full config (default ``SiPMConfig()``).
+    ``config`` must be a full config (default: a copy of ``presets.MU2E_CRV_SIPM``).
     """
 
     name = "mu2e_sipm"
@@ -49,7 +55,10 @@ class Mu2eSiPMBackend:
         injected = simulate is not None
         self._simulate = simulate if injected else sipm_pixel.simulate
         self._photon_map = photon_map
-        self._config = SiPMConfig() if config is None else config
+        if config is None:
+            from ..presets import MU2E_CRV_SIPM
+            config = dataclasses.replace(MU2E_CRV_SIPM)
+        self._config = config
         self.t_end = float(t_end)
         self._require_simulate_config_fields()
 
@@ -105,6 +114,13 @@ def bind_sipm_pixel(photon_map=None, config=None, **kwargs: Any) -> Mu2eSiPMBack
     return Mu2eSiPMBackend(photon_map=pmap, config=config, **kwargs)
 
 
+def _deprecated_binder(name: str) -> None:
+    warnings.warn(
+        f"scintfibrefastsim.backends.{name} is deprecated and will be removed in the next release; "
+        f"use crvfastsim.response.sipm.{name} (mu2e-fastsim), or bind_sipm_pixel(photon_map, config) here.",
+        DeprecationWarning, stacklevel=3)
+
+
 def bind_crvfastsim_sipm(
     *,
     sipm_module: Any = None,
@@ -112,12 +128,17 @@ def bind_crvfastsim_sipm(
     config: Any = None,
     **kwargs: Any,
 ) -> Mu2eSiPMBackend:
-    """Bind ``crvfastsim.response.sipm`` into a ``Mu2eSiPMBackend``.
+    """Bind ``crvfastsim.response.sipm`` into a ``Mu2eSiPMBackend``. Deprecated (moves to the experiment layer).
 
     Imports crvfastsim only when ``sipm_module`` is omitted. ``photon_map`` defaults
     to ``sipm_module.photon_map()`` (needs ``$CRVFS_LOOKUP_DIR`` / Mu2e inputs).
     Pass ``photon_map=uniform_photon_map()`` for a public synthetic map (no Mu2e inputs).
     """
+    _deprecated_binder("bind_crvfastsim_sipm")
+    return _bind_crvfastsim_sipm(sipm_module=sipm_module, photon_map=photon_map, config=config, **kwargs)
+
+
+def _bind_crvfastsim_sipm(*, sipm_module=None, photon_map=None, config=None, **kwargs):
     if sipm_module is None:
         from crvfastsim.response import sipm as sipm_module  # type: ignore
     if config is None:
@@ -143,7 +164,9 @@ def bind_crvfastsim_sipm_synthetic(
     n: int = 40,
     **kwargs: Any,
 ) -> Mu2eSiPMBackend:
-    """Bind real ``sipm.simulate`` with a uniform public photon map (no CRVFS_LOOKUP_DIR)."""
+    """Bind real ``sipm.simulate`` with a uniform public photon map (no CRVFS_LOOKUP_DIR). Deprecated (moves to the
+    experiment layer)."""
+    _deprecated_binder("bind_crvfastsim_sipm_synthetic")
     if sipm_module is None:
         from crvfastsim.response import sipm as sipm_module  # type: ignore
     cfg = kwargs.pop("config", None)
@@ -151,7 +174,7 @@ def bind_crvfastsim_sipm_synthetic(
         cfg = sipm_module.SiPMConfig(
             pixel_id="truncate", thermal_rate=0.0, trap0_prob=0.0, trap1_prob=0.0,
         )
-    return bind_crvfastsim_sipm(
+    return _bind_crvfastsim_sipm(
         sipm_module=sipm_module,
         photon_map=uniform_photon_map(n),
         config=cfg,

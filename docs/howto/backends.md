@@ -12,11 +12,18 @@ Core `Arrival` values are optical (pre-PDE). `sipm_pixel.simulate` draws pixel
 firing itself; do not apply a separate PDE scale in `detect`.
 
 ```python
-from scintfibrefastsim.backends import SiPMConfig, bind_sipm_pixel
+from dataclasses import replace
+from scintfibrefastsim.backends import bind_sipm_pixel
+from scintfibrefastsim.presets import MU2E_CRV_SIPM
 
-backend = bind_sipm_pixel()                                  # flat photon map, default SiPMConfig
-backend = bind_sipm_pixel(photon_map=pmap, config=SiPMConfig(cross_talk=0.05, pixel_id="truncate"))
+backend = bind_sipm_pixel()                                  # flat photon map, the MU2E_CRV_SIPM preset
+backend = bind_sipm_pixel(photon_map=pmap, config=replace(MU2E_CRV_SIPM, cross_talk=0.05, pixel_id="truncate"))
 ```
+
+Experiment values are named presets (`scintfibrefastsim.presets`: `MU2E_CRV_SIPM`, `MU2E_CRV_FRONTEND`,
+`NOVA_ND_APD`, `NOVA_ND_READOUT`, `NOVA_TDR_CELL`, `NOVA_CELL_OPTICS`). `SiPMConfig()` and `FrontEndConfig()` with
+the Mu2e values left implicit still work for one release and warn (`DeprecationWarning`); start from a preset with
+`dataclasses.replace`. The crvfastsim binders move to mu2e-fastsim (`crvfastsim.response.sipm`).
 
 ## Stochastic chain: arrivals, SiPM, waveform
 
@@ -26,12 +33,13 @@ reference with a JAX twin that takes `dtype` (float32 or float64; host times, ch
 ```python
 import jax, numpy as np
 from scintfibrefastsim.response import arrivals, arrivals_jax
-from scintfibrefastsim.backends import sipm_pixel, sipm_pixel_jax, waveform, waveform_jax
+from scintfibrefastsim import presets
+from scintfibrefastsim.backends import sipm_pixel_jax, waveform_jax
 
 step, chan, t = arrivals_jax.substep_photons(arrivals_jax.DeviceTable(table, "float32"), rows, jax.random.PRNGKey(0))
-q = sipm_pixel_jax.simulate(chan, t, step, pmap, sipm_pixel.SiPMConfig(), np.random.default_rng(0),
+q = sipm_pixel_jax.simulate(chan, t, step, pmap, presets.MU2E_CRV_SIPM, np.random.default_rng(0),
                             jax.random.PRNGKey(1), dtype="float32")
-digis = waveform_jax.synthesize(q["chan"], q["time"], q["charge"], tdc0, waveform.FrontEndConfig(), template,
+digis = waveform_jax.synthesize(q["chan"], q["time"], q["charge"], tdc0, presets.MU2E_CRV_FRONTEND, template,
                                 period=12.5, rng_key=jax.random.PRNGKey(2), dtype="float32")
 ```
 
@@ -87,3 +95,24 @@ Channels that share an APD and front-end board can couple (off by default):
 Upstream of the APD, `scintfibrefastsim.response.light(edep, dedx, distance, cell, optics, table=None)` gives
 expected photons at the pixel and their delay for a `Cell` (`geometry.nova_cell_tdr()`), analytic or from a
 `CellTable`. A detector simulation multiplies by `apd.qe` and hands the per-channel sums to `nova_apd`.
+
+## Single-ended strip and channel readout
+
+A strip read out at one end by one fibre (`response.strip`, JAX twin `strip_jax`): every value is a parameter.
+
+```python
+from scintfibrefastsim.response import strip
+from scintfibrefastsim.backends import readout
+
+p = strip.StripParams(light_yield=..., birks_kb=..., atten_length=..., path_factor=..., frac_short=...,
+                      far_reflectivity=..., tau_scint=..., tau_wls=..., refractive_index=...)
+r = strip.expected(edep, dedx, d, length, p)       # pe_short, pe_long, t_short, t_long (d from the readout end)
+t1 = strip.first_photon_time(r.pe_short, r.pe_long, r.t_short, r.t_long, p)
+
+cfg = readout.ReadoutConfig(window=..., dead_time=..., threshold=..., paralysable=False, zero_suppress=True)
+records = readout.readout(chan, time, pe, cfg)     # per channel: window, dead time, threshold
+```
+
+`readout` merges hits within the window opened by the first hit on a live channel, then holds the channel dead
+(non-paralysable or paralysable); `expected_rates` and `threshold_probability` are the expected-mode companions.
+For one central fibre in a photon table, set `PhotonTable(..., fiber_separation=0.0, n_fibers=1)`.

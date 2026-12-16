@@ -26,7 +26,7 @@ import jax
 import jax.numpy as jnp
 
 from .._device import as_float, check_dtype, host, to_device
-from .arrivals import COUNTS, ORDER, ROW_KEYS, STRIP_CONSTANTS, TABLES
+from .arrivals import COUNTS, ORDER, ROW_KEYS, STRIP_CONSTANTS, TABLES, strip_constants  # noqa: F401
 
 jax.config.update("jax_enable_x64", True)
 
@@ -70,7 +70,7 @@ class DeviceTable:
         self.edges = {k: to_device(np.asarray(v), dtype) for k, v in L.edges.items()}
         self.p_typical = 2.0 * float(L.tables["scint"].prob.mean())  # buffer estimate for device_photons (x2 margin)
         self.nb = StaticDict({k: len(v) - 1 for k, v in L.edges.items()})
-        self.const = tuple(float(getattr(L, k)) for k in STRIP_CONSTANTS)
+        self.const = strip_constants(L)
         self.order = _static_order(order)
 
 
