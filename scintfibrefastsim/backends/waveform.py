@@ -46,13 +46,21 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .._defaults import warn_implicit_defaults
 
+# Fields whose defaults are Mu2e CRV values (required from the next release); the options after them keep defaults.
+MU2E_DEFAULT_FIELDS = ("single_pe_precision", "single_pe_stretch", "single_pe_max_time", "single_pe_reference_charge",
+                       "min_voltage", "noise", "samples_zs", "adc_conversion", "pedestal", "min_adc", "max_adc")
+
+
+@warn_implicit_defaults("scintfibrefastsim.presets.MU2E_CRV_FRONTEND", MU2E_DEFAULT_FIELDS)
 @dataclass(frozen=True)
 class FrontEndConfig:
     """Template sampling and stretch, template length [ns], reference charge of the template [C], zero-suppression
     threshold [V], noise [V], digi length [samples], ADC conversion [counts/V], pedestal and ADC range. Defaults:
-    the Mu2e CRV values (Offline ``CRVResponse/fcl/prolog_v12.fcl``). Then the options of the module docstring
-    (``lead_periods`` ... ``template_lockstep``); their defaults keep the original front end."""
+    the Mu2e CRV values (Offline ``CRVResponse/fcl/prolog_v12.fcl``), deprecated: start from
+    ``presets.MU2E_CRV_FRONTEND``. Then the options of the module docstring (``lead_periods`` ...
+    ``template_lockstep``); their defaults keep the original front end and stay optional."""
     single_pe_precision: float = 0.5
     single_pe_stretch: float = 1.047
     single_pe_max_time: float = 100.0

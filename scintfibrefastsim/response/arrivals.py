@@ -8,7 +8,7 @@ Inputs:
 * a **photon table** (duck-typed, e.g. a table set produced through ``scintfibrefastsim.core`` and stored in an
   experiment's format): the strip constants ``half_thickness``, ``half_width``, ``half_length``,
   ``fiber_separation``, ``hole_radius_x``, ``hole_radius_y``, ``fiber_radius``, ``corner_radius``,
-  ``fiber_decay_time``; ``edges`` {x, y, z, beta, theta, phi, r: increasing bin edges}; and ``tables``
+  ``fiber_decay_time`` and optionally ``n_fibers`` (2 if absent); ``edges`` {x, y, z, beta, theta, phi, r: increasing bin edges}; and ``tables``
   {``TABLES[i]``: per-bin arrays ``prob`` [N] (arrival probability at the sensor), ``delays`` [N, D] (delay-histogram
   weights, 1 ns bins), ``delay_sum`` [N], and for a nonzero fibre decay time ``emis`` [N, E], ``emis_sum`` [N]}
   for the three photon sources of ``core.binning.SIM_TYPES`` (scintillation, Cerenkov in the scintillator,
@@ -23,10 +23,13 @@ Inputs:
   to the output. Mirroring a table to the other sensors of a strip, sector or module choices and the yields are the
   experiment's.
 
+Fibres: ``n_fibers = 2`` (the default) puts two fibres and their elliptical holes at y = +-fiber_separation/2, x = 0;
+``n_fibers = 1`` puts one central fibre at the origin and needs ``fiber_separation = 0`` (as ``core.Counter``), e.g. a
+single-ended strip with one central fibre.
+
 Per substep (centre of each of ``nsub`` equal pieces of the segment): in the scintillator (rounded rectangle minus
-two elliptical fibre holes at y = +-fiber_separation/2) the scintillation and scintillator-Cerenkov bins; else inside
-a fibre the fibre-Cerenkov bin (beta, theta, phi, r, z), phi the angle between the segment direction and the radius
-vector in (x, y). Arrivals are Binomial(n, min(1, prob x dev x exp(-mu z))) per substep and source; each arrival's
+the fibre holes) the scintillation and scintillator-Cerenkov bins; else inside a fibre the fibre-Cerenkov bin
+(beta, theta, phi, r, z), phi the angle between the segment direction and the radius vector of that fibre in (x, y). Arrivals are Binomial(n, min(1, prob x dev x exp(-mu z))) per substep and source; each arrival's
 time is the substep time plus a delay drawn from its bin's histogram (the first j with u x delay_sum <= cumsum_j) plus,
 for a nonzero fibre decay time, Gamma(n_emissions, decay) fibre re-emission delays.
 
@@ -45,6 +48,28 @@ ORDER = {"scint": ("x", "y", "z"), "ckscint": ("x", "y", "z", "beta"),
 ROW_KEYS = ("t0", "t1", "beta", "theta", "dev", "mu", "n_scint", "n_ck_s", "n_ck_f")
 STRIP_CONSTANTS = ("half_thickness", "half_width", "half_length", "fiber_separation", "hole_radius_x",
                    "hole_radius_y", "fiber_radius", "corner_radius")
+N_FIBERS = (1, 2)
+
+
+def fiber_half_separation(L):
+    """Hole and fibre centres at y = +-this (x = 0): ``fiber_separation / 2`` for two fibres, 0 for one central fibre.
+
+    ``L.n_fibers`` (2 if the table has no such field) must be 1 or 2; one fibre needs ``fiber_separation == 0``."""
+    n = getattr(L, "n_fibers", 2)
+    if n not in N_FIBERS:
+        raise ValueError(f"photon table n_fibers must be 1 or 2, got {n!r}")
+    if n == 1:
+        if L.fiber_separation != 0:
+            raise ValueError("a single fibre sits at the origin: fiber_separation must be 0")
+        return 0.0
+    return L.fiber_separation / 2
+
+
+def strip_constants(L):
+    """The ``STRIP_CONSTANTS`` of a table as floats, with the separation of its fibre layout (``fiber_half_separation``
+    times 2); the tuple the device twins compile in."""
+    sep = float(2.0 * fiber_half_separation(L))
+    return tuple(sep if k == "fiber_separation" else float(getattr(L, k)) for k in STRIP_CONSTANTS)
 
 
 @dataclass
@@ -74,6 +99,10 @@ class PhotonTable:
     fiber_decay_time: float = 0.0
     name: str = "table"
     extra: dict = field(default_factory=dict)
+    n_fibers: int = 2                   # 2: fibres at y = +-fiber_separation/2; 1: one central fibre (separation 0)
+
+    def __post_init__(self):
+        fiber_half_separation(self)
 
 
 def beta_of(p0, p1, mass):
@@ -148,10 +177,11 @@ def sample_emissions(T, bins, rng):
 
 
 def inside_scint(L, x, y, z):
-    """In the scintillator: the rounded rectangle, minus the two elliptical fibre holes, inside the length."""
+    """In the scintillator: the rounded rectangle, minus the elliptical fibre holes, inside the length."""
+    s2 = fiber_half_separation(L)
     ax, ay = np.abs(x), np.abs(y)
     ok = (ax < L.half_thickness) & (ay < L.half_width) & (np.abs(z) < L.half_length)
-    ell = (ax / L.hole_radius_x) ** 2 + ((ay - L.fiber_separation / 2) / L.hole_radius_y) ** 2
+    ell = (ax / L.hole_radius_x) ** 2 + ((ay - s2) / L.hole_radius_y) ** 2
     ok &= ell >= 1.0
     cx, cy = L.half_thickness - L.corner_radius, L.half_width - L.corner_radius
     corner = (ax > cx) & (ay > cy) & (np.hypot(ax - cx, ay - cy) > L.corner_radius)
@@ -159,12 +189,14 @@ def inside_scint(L, x, y, z):
 
 
 def inside_fiber(L, x, y, z, dx, dy):
-    """In a fibre: (flag, r, phi); phi is the angle between the step direction and the radius vector in (x, y)."""
+    """In a fibre: (flag, r, phi); phi is the angle between the step direction and the radius vector in (x, y) (one
+    central fibre: both centres at the origin)."""
+    s2 = fiber_half_separation(L)
     ok = np.abs(z) < L.half_length
-    r0 = np.hypot(x, y + L.fiber_separation / 2)
-    r1 = np.hypot(x, y - L.fiber_separation / 2)
+    r0 = np.hypot(x, y + s2)
+    r1 = np.hypot(x, y - s2)
     in0, in1 = r0 <= L.fiber_radius, r1 <= L.fiber_radius
-    ry = np.where(in1, y - L.fiber_separation / 2, y + L.fiber_separation / 2)
+    ry = np.where(in1, y - s2, y + s2)
     r = np.where(in1, r1, r0)
     norm = np.hypot(dx, dy) * r
     cosang = np.where(norm > 0, (dx * x + dy * ry) / np.where(norm > 0, norm, 1.0), 1.0)

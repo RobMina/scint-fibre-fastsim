@@ -2,8 +2,8 @@ cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
 type: software
 title: "scint-fibre-fastsim: scintillator and wavelength-shifting fibre optical Monte Carlo for fast detector simulation"
-version: "0.1.6"
-date-released: "2026-11-20"
+version: "0.1.7"
+date-released: "2026-12-16"
 doi: "10.5281/zenodo.24418804"
 authors:
   - family-names: Mina
