@@ -12,6 +12,14 @@ source). On the device, per chunk of rows padded to a power-of-two bucket:
 ``device_photons`` sizes kernel B from the expected count instead and leaves the arrivals on the device.
 Tables with a nonzero fibre decay time are refused (the twin has no emission draw).
 
+Draws: kernel A's Binomial(n, p) is ``jax.random.binomial`` by default (``binomial="jax"``). That sampler's draws
+depend on the array's size: its rejection loop (BTRS, used where n p > 10) runs until every element of the array is
+accepted and keeps each element's last acceptance, so an element accepted early is redrawn while others still run,
+and a larger substep buffer SB (more padding) changes the draws of the same substeps. ``binomial="stable"``
+(opt-in, a different random stream with the same law) draws each element with its own key under ``vmap``, which
+keeps the first acceptance: a substep's arrivals depend only on the key, its position and its (n, p), not on SB
+(``stable_binomial``). Kernel B's delay draws are uniforms and never depend on the buffer size.
+
 Precision: ``DeviceTable(L, dtype)`` holds the table in the device float, and every kernel takes ``dtype``
 (float32 or float64, static) for its floating creators, samplers and inputs (``scintfibrefastsim._device``). No
 matmuls (no TF32 concern). x64 is enabled at import (64-bit integers and indices).
@@ -32,6 +40,7 @@ jax.config.update("jax_enable_x64", True)
 
 MIN_BUCKET = 1 << 12
 F64 = np.dtype("float64")
+BINOMIALS = ("jax", "stable")    # kernel A's Binomial sampler: jax.random.binomial (default), or stable_binomial
 
 
 def bucket(n):
@@ -95,9 +104,30 @@ def _flat(b, nb, names):
     return out, ok
 
 
-@partial(jax.jit, static_argnames=("SB", "nb", "const", "offsets", "order", "dtype"))
-def kernel_a(rows, key, edges, prob, SB, nb, const, offsets, order=_static_order(ORDER), dtype=F64):
-    """Rows (padded) -> per substep: arrivals per source [SB, 3], their table bins [SB, 3], times [SB], row ids [SB]."""
+def stable_binomial(key, n, p, dtype=F64):
+    """Binomial(n, p) draws of ``n`` and ``p`` (broadcast together), each element from its own key
+    (``jax.random.split(key, size)``, prefix-stable with ``jax_threefry_partitionable``, the JAX default) with
+    ``jax.random.binomial`` under ``vmap``: a vmapped rejection loop stops updating an element once it is accepted, so
+    every element keeps its first acceptance and its draw depends only on the key, its flat position and its (n, p),
+    not on the array's size or the other elements. Same law as ``jax.random.binomial``; a different random stream."""
+    dtype = check_dtype(dtype)
+    if not jax.config.jax_threefry_partitionable:
+        raise RuntimeError("stable_binomial needs jax_threefry_partitionable (prefix-stable key splits)")
+    n, p = jnp.broadcast_arrays(as_float(jnp.asarray(n), dtype), as_float(jnp.asarray(p), dtype))
+    if n.size == 0:
+        return jnp.zeros(n.shape, dtype)
+    keys = jax.random.split(key, n.size)
+    draw = jax.vmap(lambda k, a, b: jax.random.binomial(k, a, b, dtype=dtype))
+    return draw(keys, n.ravel(), p.ravel()).reshape(n.shape)
+
+
+@partial(jax.jit, static_argnames=("SB", "nb", "const", "offsets", "order", "dtype", "binomial"))
+def kernel_a(rows, key, edges, prob, SB, nb, const, offsets, order=_static_order(ORDER), dtype=F64, binomial="jax"):
+    """Rows (padded) -> per substep: arrivals per source [SB, 3], their table bins [SB, 3], times [SB], row ids [SB].
+    ``binomial``: "jax" (default, jax.random.binomial: the draws depend on SB) or "stable" (``stable_binomial``: a
+    substep's arrivals do not depend on SB; a different random stream)."""
+    if binomial not in BINOMIALS:
+        raise ValueError(f"binomial must be one of {BINOMIALS}, not {binomial!r}")
     rows = {k: as_float(v, dtype) for k, v in rows.items()}
     edges = {k: as_float(v, dtype) for k, v in edges.items()}
     prob = as_float(prob, dtype)
@@ -137,7 +167,10 @@ def kernel_a(rows, key, edges, prob, SB, nb, const, offsets, order=_static_order
     gbin = jnp.where(bins >= 0, bins + jnp.asarray(offsets)[None, :], 0)
     pr = jnp.minimum(prob[gbin] * (rows["dev"][ri] * jnp.exp(-rows["mu"][ri] * z))[:, None], 1.0)
     n = jnp.where((bins >= 0) & valid[:, None], n, 0)
-    narr = jax.random.binomial(key, n.astype(dtype), pr, dtype=dtype).astype(jnp.int64)
+    if binomial == "stable":
+        narr = stable_binomial(key, n.astype(dtype), pr, dtype=dtype).astype(jnp.int64)
+    else:
+        narr = jax.random.binomial(key, n.astype(dtype), pr, dtype=dtype).astype(jnp.int64)
     narr = jnp.where(n > 0, narr, 0)
     return narr, gbin, t, ri
 
