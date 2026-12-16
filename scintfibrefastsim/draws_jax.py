@@ -5,7 +5,8 @@ where n p > 10; transformed rejection for the Poisson where lam >= 10) until eve
 and keep each element's *last* acceptance: an element accepted early is redrawn while other elements still run. The
 lanes below those thresholds (inversion, Knuth) also feed placeholder entries into the rejection loop. So the draw of
 an element depends on the array's size and on the other elements, padding included: a larger (padded) buffer changes
-the draws of the same elements.
+the draws of the same elements. (Seen with jax 0.11.2, the version mu2e-fastsim pins, for both samplers; with jax
+0.12.1 the binomial still depends on the size and the Poisson tested here does not.)
 
 ``stable_binomial`` and ``stable_poisson`` draw each element from its own key (``jax.random.split(key, size)``,
 prefix-stable with ``jax_threefry_partitionable``, the JAX default) with the JAX sampler under ``vmap``: a vmapped
