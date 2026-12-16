@@ -37,12 +37,14 @@ def test_stable_binomial_does_not_depend_on_the_array_size(dtype):
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_jax_binomial_depends_on_the_array_size(dtype):
     """Why the option exists: jax.random.binomial's BTRS loop runs until every element is accepted and keeps each
-    element's last acceptance, so the same elements drawn in a larger array come out different."""
+    element's last acceptance, so the same elements drawn in a larger array come out different (jax 0.11.2, the
+    version mu2e-fastsim pins, and 0.12.1). Skipped on a JAX version whose sampler is size-stable."""
     n, p = np.full(20000, 300.0), np.full(20000, 0.4)
     key = jax.random.key(3)
     full = np.asarray(jax.random.binomial(key, n, p, dtype=dtype))
     small = np.asarray(jax.random.binomial(key, n[:10], p[:10], dtype=dtype))
-    assert not np.array_equal(small, full[:10])
+    if np.array_equal(small, full[:10]):       # the behaviour of a JAX version, not of this package
+        pytest.skip(f"jax {jax.__version__}: jax.random.binomial is size-stable here")
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -143,12 +145,14 @@ def test_stable_poisson_does_not_depend_on_the_array_size(dtype):
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_jax_poisson_depends_on_the_array_size(dtype):
     """Why stable_poisson exists: jax.random.poisson's rejection loop (lam >= 10) keeps each element's last
-    acceptance and runs until every element is accepted."""
+    acceptance and runs until every element is accepted (jax 0.11.2, the version mu2e-fastsim pins; jax 0.12.1
+    draws these the same at both sizes). Skipped on a JAX version whose sampler is size-stable."""
     lam = np.full(20000, 50.0, dtype)
     key = jax.random.key(3)
     full = np.asarray(jax.random.poisson(key, lam))
     small = np.asarray(jax.random.poisson(key, lam[:10]))
-    assert not np.array_equal(small, full[:10])
+    if np.array_equal(small, full[:10]):       # e.g. jax 0.12.1: the behaviour of a JAX version, not of this package
+        pytest.skip(f"jax {jax.__version__}: jax.random.poisson is size-stable here")
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
