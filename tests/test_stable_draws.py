@@ -14,7 +14,7 @@ DTYPES = ("float32", "float64")
 
 
 def _lanes(rng, size):
-    """Inversion lanes (n p <= 10) and BTRS lanes (n p > 10), with p on both sides of 1/2."""
+    """Inversion lanes (n min(p, 1 - p) <= 10) and BTRS lanes (above), with p on both sides of 1/2."""
     return rng.integers(0, 400, size).astype(np.float64), rng.uniform(0.0, 1.0, size)
 
 
@@ -72,7 +72,7 @@ def test_stable_binomial_empty_and_refusals():
 
 def _table(rng):
     """A table with large arrival probabilities: with tens to hundreds of photons per substep, kernel A's binomials
-    run BTRS (n p > 10)."""
+    run BTRS (n min(p, 1 - p) > 10)."""
     edges = {"x": np.linspace(0, 10, 5), "y": np.linspace(-26, 26, 9), "z": np.linspace(-1000, 1000, 11),
              "beta": np.linspace(0.4, 1, 4), "theta": np.linspace(0, np.pi, 5), "phi": np.linspace(0, np.pi, 4),
              "r": np.linspace(0, 0.7, 4)}
@@ -122,7 +122,6 @@ def test_kernel_a_stable_binomial_does_not_depend_on_the_substep_buffer(dtype):
         run(S, binomial="numpy")
 
 
-
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_photon_drivers_take_the_binomial_switch(dtype):
     """device_photons (fused and split) forward binomial="stable" to kernel A: fused and split give the same photons,
@@ -130,7 +129,7 @@ def test_photon_drivers_take_the_binomial_switch(dtype):
     rng = np.random.default_rng(6)
     dt = AJ.DeviceTable(_table(rng), dtype)
     rows = _rows(rng, 64)
-    key = jax.random.PRNGKey(4)
+    key = jax.random.key(4)
     fused = AJ.device_photons(dt, rows, key, binomial="stable")
     split = AJ.device_photons(dt, rows, key, split=True, binomial="stable")
     default = AJ.device_photons(dt, rows, key)
@@ -141,6 +140,8 @@ def test_photon_drivers_take_the_binomial_switch(dtype):
     assert not (nf == nd and np.array_equal(np.asarray(fused["chan"]), np.asarray(default["chan"])))
     assert abs(nf / nd - 1) < 5 * np.sqrt(2 / nd)
     _, _, ts = AJ.substep_photons(dt, rows, key, binomial="stable")
+    _, _, tj = AJ.substep_photons(dt, rows, key)
+    assert not (len(ts) == len(tj) and np.array_equal(ts, tj))          # substep_photons forwards the switch too
     assert abs(len(ts) / nd - 1) < 5 * np.sqrt(2 / nd)
 
 # stable_poisson (draws_jax): the same properties for Poisson counts.
