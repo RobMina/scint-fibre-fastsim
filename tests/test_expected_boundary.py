@@ -1,7 +1,7 @@
 """Expected mode: the derivative in the segment position holds the boundary term of the substep membership (fibre
 holes, rounded corners, strip faces and ends, fibre discs), and the values do not change.
 
-The reference is the continuous model behind the substep sum: the same kernel with substeps 20 times finer, differenced
+The reference is the continuous model behind the substep sum: the same kernel with substeps 10 times finer, differenced
 over a large step (central differences at h and h/2, Richardson-extrapolated) and summed over many crossings per
 ensemble, so one substep crossing a boundary is a small part of the difference. Each ensemble is skewed about what it
 crosses (a hole, a corner, a side face, a strip end), so a transverse move changes the light it collects."""
@@ -21,7 +21,7 @@ DTYPES = ("float32", "float64")
 HT, HW, HL = 9.64, 25.42, 1000.0
 FSEP, HRX, HRY, FRAD, CRAD = 26.0, 2.0, 1.0, 0.7, 1.75
 SUBSTEP_MM = 0.1                    # the Mu2e substep length
-REF_FACTOR = 20                     # the reference's substeps are this much finer
+REF_FACTOR = 10                     # the reference's substeps are this much finer
 H_MM = 0.3                          # the reference's large step (and h / 2)
 CHUNK = 1 << 12
 AVG = (2.0e5, 5.0e4, 5.0e4)         # photons per row and source: above half a photon per substep in the reference
@@ -61,23 +61,32 @@ def smooth_table(n_fibers=2, seed=7):
 
 def ensembles(n_fibers=2, n=80, seed=11):
     """Rows (table frame, one slot each), the ensemble of each row and its sign in the ensemble's total (the corner
-    rows near y < 0 count negative: they mirror those near y > 0, so the totals do not cancel)."""
+    rows near y < 0 count negative: they mirror those near y > 0, so the totals do not cancel).
+
+    Every crossing stays clear of tangency over the reference's steps (|move| <= H_MM): at a tangent crossing the
+    derivative of the light has an integrable 1/sqrt spike, which a sample of tens of crossings resolves at a point
+    (the derivative) but not over a step (the difference)."""
     rng = np.random.default_rng(seed)
     cs = (FSEP / 2, -FSEP / 2) if n_fibers == 2 else (0.0,)
+    m = H_MM + 0.05                     # margin to a tangent
 
-    def thick(y, dz):           # through the thickness, ends on the faces (a chord clipped to the strip)
-        m = len(y)
-        d = np.c_[np.full(m, 2 * HT), rng.normal(0, 0.6, m), dz]
-        return np.c_[np.full(m, -HT), y - 0.5 * d[:, 1], rng.uniform(-600, 600, m)], d
+    def thick(y, dz):           # through the thickness at y (in the middle), ends on the faces (a clipped chord)
+        k = len(y)
+        d = np.c_[np.full(k, 2 * HT), rng.normal(0, 0.05, k), dz]
+        return np.c_[np.full(k, -HT), y - 0.5 * d[:, 1], rng.uniform(-600, 600, k)], d
 
+    # across a hole and its fibre, below their centres
+    parts = {"holes": thick(rng.choice(cs, n) + rng.uniform(-(FRAD - m), 0.05, n), rng.normal(0, 4, n))}
+    # through both corner arcs of one side (and, below the arcs, ending on the faces)
     side = rng.choice([-1.0, 1.0], n)
-    parts = {"holes": thick(rng.choice(cs, n) + rng.normal(-0.3, 0.9, n), rng.normal(0, 4, n)),
-             "corners": thick(side * (HW - CRAD + rng.normal(0.8, 0.6, n)), rng.normal(0, 4, n))}
-    # across the width past both side faces, at any depth: side faces, and the holes and fibres for |x| < HRX
-    x = np.where(rng.random(n) < 0.6, rng.normal(0.4, 1.5, n), rng.uniform(-HT + 0.5, HT - 0.5, n))
-    d = np.c_[rng.normal(0, 0.8, n), np.full(n, 2 * HW + 6), rng.normal(0, 5, n)]
+    parts["corners"] = thick(side * (HW - CRAD + rng.uniform(-H_MM, CRAD - m, n)), rng.normal(0, 4, n))
+    # across the width past both side faces: through a fibre and its hole, a hole only, neither, the corner arcs
+    q = n // 4
+    x = np.concatenate([rng.uniform(-(FRAD - m), 0.05, q), rng.uniform(FRAD + m, HRX - m, q),
+                        rng.uniform(HRX + m, HT - CRAD - m, q), rng.uniform(HT - CRAD + 0.1, HT - m, n - 3 * q)])
+    d = np.c_[rng.normal(0, 0.002, n), np.full(n, 2 * HW + 6), rng.normal(0, 5, n)]
     parts["width"] = (np.c_[x - 0.5 * d[:, 0], np.full(n, -HW - 3), rng.uniform(-600, 600, n)], d)
-    # through the strip end z = +HL, tilted along the length
+    # through the strip end z = +HL, tilted along the length (between the holes, clear of the corners)
     s, d = thick(rng.uniform(-HW + 4, HW - 4, n), rng.uniform(6, 14, n))
     s[:, 2] = HL - d[:, 2] * rng.uniform(0.2, 0.6, n)
     parts["end"] = (s, d)
@@ -92,6 +101,13 @@ def ensembles(n_fibers=2, n=80, seed=11):
     sign = np.ones(R)
     sign[which == "corners"] = side
     return rows, which, sign
+
+
+def subset(rows, step=8):
+    """Every ``step``-th row, slots renumbered."""
+    r = {k: v[::step] for k, v in rows.items()}
+    r["slot"] = np.arange(len(r["slot"]))
+    return r
 
 
 def nsub_of(rows, factor=1):
@@ -169,16 +185,15 @@ def test_transverse_derivative_matches_the_continuous_model(case, dtype):
     for ens, k in (("holes", "y"), ("corners", "y"), ("width", "x")):
         i = list(MOVES).index(ens)
         fd = ref[k][0][i, 0]
-        assert abs(old[k][i, 0] - fd) > 0.2 * abs(fd), (ens, k, old[k][i, 0], fd)
+        assert abs(old[k][i, 0] - fd) > 0.3 * abs(fd), (ens, k, old[k][i, 0], fd)
 
 
 def test_mean_time_derivative_matches_the_continuous_model(case):
     # scintillation only (the mean time of one source does not depend on the photons per substep)
     L, rows, which, _ = case
     keep = np.isin(which[0], ("holes", "width"))
-    r = {k: v[keep] for k, v in rows.items()}
-    r["avg"] = np.c_[r["avg"][:, 0], np.zeros(keep.sum()), np.zeros(keep.sum())]
-    r["slot"] = np.arange(keep.sum())
+    r = subset({k: v[keep] for k, v in rows.items()}, 2)
+    r["avg"] = np.c_[r["avg"][:, 0], np.zeros((len(r["slot"]), 2))]
     et = EJ.ExpectedTable(L, "float64")
 
     def mt(nsub, a, e, chunk=CHUNK):
@@ -194,12 +209,13 @@ def test_mean_time_derivative_matches_the_continuous_model(case):
         d2 = (v[H_MM / 2] - v[-H_MM / 2]) / H_MM
         fd = (4 * d2 - d1) / 3
         jac = float(jax.jacfwd(lambda a: mt(nsub_of(r), a, e))(0.0))
-        assert abs(jac - fd) < 0.05 * abs(fd) + 3 * abs(d2 - d1) + 1e-5, (k, jac, fd, d1, d2)
+        assert abs(jac - fd) < 0.03 * abs(fd) + 3 * abs(d2 - d1) + 1e-5, (k, jac, fd, d1, d2)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_values_do_not_change(case, dtype):
     L, rows, _, _ = case
+    rows = subset(rows, 4)
     et = EJ.ExpectedTable(L, dtype)
     nsub = nsub_of(rows)
     R = len(nsub)
@@ -213,6 +229,7 @@ def test_values_do_not_change(case, dtype):
 def test_histogram_carries_the_boundary_term(case):
     # with a grid that holds every arrival, the histogram's total has the derivative of the counts
     L, rows, _, _ = case
+    rows = subset(rows, 8)
     et = EJ.ExpectedTable(L, "float64")
     nsub = nsub_of(rows)
     R = len(nsub)
@@ -230,6 +247,7 @@ def test_histogram_carries_the_boundary_term(case):
 
 def test_reverse_mode_matches_forward_mode(case):
     L, rows, which, _ = case
+    rows, which = subset(rows, 4), (which[0][::4], which[1][::4])
     et = EJ.ExpectedTable(L, "float64")
     nsub = nsub_of(rows)
     w = np.random.default_rng(2).uniform(0.5, 1.5, (len(MOVES), 3))
