@@ -190,24 +190,22 @@ def test_transverse_derivative_matches_the_continuous_model(case, dtype):
     for i, ens in enumerate(MOVES):
         for k in MOVES[ens]:
             fd, err = ref[k]
-            for s in range(3):
-                # the boundary term itself sets the scale where the move barely changes the light (e.g. a segment
-                # moved along itself, both ends outside the strip)
-                scale = max(abs(fd[i, s]), abs(jac[k][i, s] - old[k][i, s]))
-                if scale < 1e-5:                    # e.g. fibre light of ensembles that never reach a fibre
-                    continue
-                if s == 2 and (ens, k) in ALONG:
-                    # a chord moved along itself keeps its fibre light, but the fibre key phi swings by pi over
-                    # ~|offset| from the fibre axis, which the 0.1 mm substeps' interior (not boundary) derivative
-                    # does not resolve
+            # a chord moved along itself keeps its fibre light, but the fibre key phi swings by pi over ~|offset|
+            # from the fibre axis, which the 0.1 mm substeps' interior (not boundary) derivative does not resolve
+            srcs = [s for s in range(3) if not (s == 2 and (ens, k) in ALONG)]
+            # the scale of the move: the largest reference derivative or boundary term over the sources, so a source
+            # whose entry and exit terms nearly cancel (e.g. Cerenkov light under an odd table) is held to it
+            scale = max(max(abs(fd[i, s]), abs(jac[k][i, s] - old[k][i, s])) for s in srcs)
+            for s in srcs:
+                if max(abs(fd[i, s]), abs(jac[k][i, s] - old[k][i, s])) < 1e-5:    # e.g. a fibre never reached
                     continue
                 assert abs(jac[k][i, s] - fd[i, s]) < 0.03 * scale + 3 * err[i, s], (ens, k, s, jac[k][i, s],
-                                                                                      fd[i, s], old[k][i, s])
-    # the substep membership alone misses the boundary term: through the holes and the corners, across the width
-    for ens, k in (("holes", "y"), ("corners", "y"), ("width", "x")):
+                                                                                      fd[i, s], old[k][i, s], scale)
+    # the substep membership alone misses the boundary term: through the holes and the corners, at the strip end
+    for ens, k in (("holes", "y"), ("corners", "y"), ("end", "z")):
         i = list(MOVES).index(ens)
         fd = ref[k][0][i, 0]
-        assert abs(old[k][i, 0] - fd) > 0.3 * abs(fd), (ens, k, old[k][i, 0], fd)
+        assert abs(old[k][i, 0] - fd) > 0.5 * abs(fd), (ens, k, old[k][i, 0], fd)
 
 
 def test_mean_time_derivative_matches_the_continuous_model(case2):
