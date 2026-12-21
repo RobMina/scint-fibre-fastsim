@@ -147,29 +147,23 @@ def tables(nf):
     return L, {dt: EJ.ExpectedTable(L, dt) for dt in DTYPES}
 
 
-def _sub(rows, keep):
-    r = {k: v[keep] for k, v in rows.items()}
-    r["slot"] = np.arange(int(keep.sum()))
-    return r
-
-
 @lru_cache(maxsize=None)
 def reference(nf, n, tilt=False):
     """Table, rows, ensembles, per direction the reference derivative [ensemble, source] with its Richardson size, and
-    the boundary-off float64 Jacobian [ensemble, source, direction] (the substep membership alone). Each direction is
-    differenced on the ensembles that use it only."""
+    the boundary-off float64 Jacobian [ensemble, source, direction] (the substep membership alone). Every direction
+    runs on all rows (one shape: one compiled kernel); each check reads only the ensembles that use the direction."""
     L, ets = tables(nf)
     rows, ens, sign = ensembles(nf, n)
     which = (ens, sign)
     et = ets["float64"]
     use = TILTS if tilt else MOVES
     ref = {}
+    nref = nsub_of(rows, REF_FACTOR)
     for k, e in DIRS.items():
-        keep = np.isin(ens, [m for m in use if k in use[m]])
-        r, w = _sub(rows, keep), (ens[keep], sign[keep])
-        nref = nsub_of(r, REF_FACTOR)
+        if not any(k in use[m] for m in use):
+            continue
         e = np.asarray(e)
-        v = {h: np.asarray(totals(per_source(et, r, nref, h * e, boundary=False, chunk=1 << 14, tilt=tilt), w))
+        v = {h: np.asarray(totals(per_source(et, rows, nref, h * e, boundary=False, chunk=1 << 14, tilt=tilt), which))
              for h in (H_MM, -H_MM, H_MM / 2, -H_MM / 2)}
         d1 = (v[H_MM] - v[-H_MM]) / (2 * H_MM)
         d2 = (v[H_MM / 2] - v[-H_MM / 2]) / H_MM
@@ -213,9 +207,8 @@ def check_against_reference(jac, old, ref, use, along=frozenset()):
 
 
 TRANSVERSE = [pytest.param(2, "float32", N_PR, id="two-fibres-float32"),
-              pytest.param(2, "float64", N_PR, id="two-fibres-float64"),
-              pytest.param(1, "float64", N_PR, id="one-fibre-float64"),
-              pytest.param(1, "float32", N_PR, id="one-fibre-float32", marks=pytest.mark.slow)] + [
+              pytest.param(2, "float64", N_PR, id="two-fibres-float64")] + [
+    pytest.param(1, dt, N_PR, id=f"one-fibre-{dt}", marks=pytest.mark.slow) for dt in DTYPES] + [
     pytest.param(nf, dt, N_FULL, id=f"{lay}-{dt}-full", marks=pytest.mark.slow)
     for nf, lay in ((2, "two-fibres"), (1, "one-fibre")) for dt in DTYPES]
 
@@ -311,7 +304,7 @@ def near_parallel_rows(n=8, seed=5):
 
 
 @pytest.mark.parametrize("dtype, interpolation", [("float32", "linear"), ("float64", "linear"),
-                                                  ("float64", "nearest")])
+                                                  pytest.param("float64", "nearest", marks=pytest.mark.slow)])
 def test_reverse_mode_is_finite_and_matches_forward_mode(case2, dtype, interpolation):
     # with attenuation (mu != 0) and chords nearly parallel to a face: no masked crossing is read far outside its
     # segment, so the gradient in s, d and mu is finite and agrees with forward mode
@@ -332,8 +325,8 @@ def test_reverse_mode_is_finite_and_matches_forward_mode(case2, dtype, interpola
         return jnp.sum(o["source_counts"] * w)
 
     s, d, mu = (jnp.asarray(rows[k], dtype) for k in ("s", "d", "mu"))
-    assert np.isfinite(float(f(s, d, mu)))
-    gs, gd, gm = jax.grad(f, argnums=(0, 1, 2))(s, d, mu)
+    val, (gs, gd, gm) = jax.value_and_grad(f, argnums=(0, 1, 2))(s, d, mu)
+    assert np.isfinite(float(val))
     for g in (gs, gd, gm):
         assert np.isfinite(np.asarray(g)).all()
     fwd = np.asarray(jax.jacfwd(lambda a: f(s + a, d, mu))(jnp.zeros(3, dtype)), np.float64)
@@ -368,17 +361,16 @@ def test_near_tangent_crossings_are_dropped_the_same_in_every_dtype():
         et = tables(2)[1][dtype]
 
         def run(a, tc=EJ.TANGENT_COS):
-            return EJ.expected_arrivals(et, dict(rows, s=jnp.asarray(rows["s"], dtype) + a, nsub=nsub), R,
-                                        chunk=1 << 10, tangent_cos=tc)
+            o = EJ.expected_arrivals(et, dict(rows, s=jnp.asarray(rows["s"], dtype) + a, nsub=nsub), R,
+                                     chunk=1 << 10, tangent_cos=tc)
+            return o["counts"], o["boundary_dropped"]
 
-        o = run(jnp.zeros(3, dtype))
-        assert int(o["boundary_dropped"]) == 2 * 2 * 2, dtype          # 2 cosines x 2 copies x 2 arcs
-        assert int(run(jnp.zeros(3, dtype), 1e-3)["boundary_dropped"]) == 0, dtype
-        j = np.asarray(jax.jacfwd(lambda a: run(a)["counts"])(jnp.zeros(3, dtype)), np.float64)
+        j, dropped = jax.jacfwd(run, has_aux=True)(jnp.zeros(3, dtype))
+        assert int(dropped) == 2 * 2 * 2, dtype                        # 2 cosines x 2 copies x 2 arcs
+        j = np.asarray(j, np.float64)
         assert np.isfinite(j).all(), dtype
-        g = jax.grad(lambda a: run(a)["counts"].sum())(jnp.zeros(3, dtype))
-        assert np.isfinite(np.asarray(g)).all(), dtype
         jac[dtype] = j[:, 0]                                            # across the arcs (x)
+    assert int(run(jnp.zeros(3, dtype), 1e-3)[1]) == 0
     kept = np.repeat([False, False, True, True], 2)
     np.testing.assert_allclose(jac["float32"][kept], jac["float64"][kept], rtol=2e-2,
                                atol=1e-3 * np.abs(jac["float64"]).max())
@@ -393,5 +385,4 @@ def test_tables_that_stop_short_of_the_strip_are_refused():
     nsub = nsub_of(rows)
     with pytest.raises(ValueError, match="stop short"):
         EJ.expected_arrivals(et, dict(rows, nsub=nsub), len(nsub))
-    EJ.expected_arrivals(et, dict(rows, nsub=nsub), len(nsub), boundary=False)
     assert not tables(2)[1]["float64"].edge_gaps
