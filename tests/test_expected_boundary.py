@@ -1,9 +1,10 @@
 """Expected mode: the derivative in the segment position holds the boundary term of the substep membership (fibre
 holes, rounded corners, strip faces and ends, fibre discs), and the values do not change.
 
-The reference is the continuous model behind the substep sum: the same kernel with substeps 10 times finer, differenced
-over a large step (central differences at h and h/2, Richardson-extrapolated) and summed over many crossings per
-ensemble, so one substep crossing a boundary is a small part of the difference. Each ensemble is skewed about what it
+The reference is the continuous model behind the substep sum: the same kernel with substeps 5 times finer and no boundary
+term (``boundary=False``: the values only), differenced over a large step (central differences at h and h/2,
+Richardson-extrapolated) and summed over many crossings per ensemble, so one substep crossing a boundary is a small part
+of the difference. Each ensemble is skewed about what it
 crosses (a hole, a corner, a side face, a strip end), so a transverse move changes the light it collects."""
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ DTYPES = ("float32", "float64")
 HT, HW, HL = 9.64, 25.42, 1000.0
 FSEP, HRX, HRY, FRAD, CRAD = 26.0, 2.0, 1.0, 0.7, 1.75
 SUBSTEP_MM = 0.1                    # the Mu2e substep length
-REF_FACTOR = 10                     # the reference's substeps are this much finer
+REF_FACTOR = 5                      # the reference's substeps are this much finer
 H_MM = 0.3                          # the reference's large step (and h / 2)
 CHUNK = 1 << 12
 AVG = (2.0e5, 5.0e4, 5.0e4)         # photons per row and source: above half a photon per substep in the reference
@@ -31,6 +32,9 @@ DIRS = {"x": (1.0, 0.0, 0.0), "y": (0.0, 1.0, 0.0), "z": (0.0, 0.0, 1.0)}
 # what each ensemble's transverse (or, for "end", longitudinal) moves cross
 MOVES = {"holes": ("x", "y"), "corners": ("y",), "width": ("x", "y"), "end": ("z",)}
 ALONG = {("holes", "x"), ("width", "y")}            # moves along the chords themselves
+# the tilts (moves of the end d) each ensemble's check uses: across the hole or corner, across the width, through the end
+TILTS = {"holes": ("y",), "corners": ("y",), "width": ("x",), "end": ("z",)}
+N_PR, N_FULL = 40, 80               # crossings per ensemble: pull-request CI, nightly (slow)
 
 
 def smooth_table(n_fibers=2, seed=7):
@@ -62,7 +66,7 @@ def smooth_table(n_fibers=2, seed=7):
                          n_fibers=n_fibers)
 
 
-def ensembles(n_fibers=2, n=80, seed=11):
+def ensembles(n_fibers=2, n=N_FULL, seed=11):
     """Rows (table frame, one slot each), the ensemble of each row and its sign in the ensemble's total (the corner
     rows near y < 0 count negative: they mirror those near y > 0, so the totals do not cancel).
 
@@ -117,10 +121,12 @@ def nsub_of(rows, factor=1):
     return factor * np.maximum((np.linalg.norm(rows["d"], axis=1) / SUBSTEP_MM).astype(np.int64), 1)
 
 
-def per_source(et, rows, nsub, shift, boundary=True, chunk=CHUNK):
+def per_source(et, rows, nsub, shift, boundary=True, chunk=CHUNK, tilt=False):
     """Source counts [3, R] per photon of each row (counts / (E[photons per substep] x nsub)): the continuous model's
-    integral, so substep counts of the same segment compare."""
-    r = dict(rows, s=jnp.asarray(rows["s"], et.dtype) + shift, nsub=nsub)
+    integral, so substep counts of the same segment compare. ``shift`` moves the start s (or, with ``tilt``, the end
+    vector d)."""
+    s, d = jnp.asarray(rows["s"], et.dtype), jnp.asarray(rows["d"], et.dtype)
+    r = dict(rows, s=s, d=d + shift, nsub=nsub) if tilt else dict(rows, s=s + shift, d=d, nsub=nsub)
     o = EJ.expected_arrivals(et, r, len(nsub), chunk=chunk, SB=EJ.capacity(nsub, chunk), boundary=boundary)
     norm = np.stack([np.asarray(EJ.expected_per_substep(jnp.asarray(rows["avg"][:, i], jnp.float64), nsub))
                      for i in range(3)]) * nsub
@@ -141,90 +147,117 @@ def tables(nf):
     return L, {dt: EJ.ExpectedTable(L, dt) for dt in DTYPES}
 
 
+def _sub(rows, keep):
+    r = {k: v[keep] for k, v in rows.items()}
+    r["slot"] = np.arange(int(keep.sum()))
+    return r
+
+
 @lru_cache(maxsize=None)
-def reference(nf):
-    """Table, rows, ensembles and per move the reference derivative [ensemble, source] with its Richardson size."""
+def reference(nf, n, tilt=False):
+    """Table, rows, ensembles, per direction the reference derivative [ensemble, source] with its Richardson size, and
+    the boundary-off float64 Jacobian [ensemble, source, direction] (the substep membership alone). Each direction is
+    differenced on the ensembles that use it only."""
     L, ets = tables(nf)
-    rows, ens, sign = ensembles(nf)
+    rows, ens, sign = ensembles(nf, n)
     which = (ens, sign)
     et = ets["float64"]
-    nref = nsub_of(rows, REF_FACTOR)
+    use = TILTS if tilt else MOVES
     ref = {}
     for k, e in DIRS.items():
+        keep = np.isin(ens, [m for m in use if k in use[m]])
+        r, w = _sub(rows, keep), (ens[keep], sign[keep])
+        nref = nsub_of(r, REF_FACTOR)
         e = np.asarray(e)
-        v = {h: np.asarray(totals(per_source(et, rows, nref, h * e, chunk=1 << 14), which))
+        v = {h: np.asarray(totals(per_source(et, r, nref, h * e, boundary=False, chunk=1 << 14, tilt=tilt), w))
              for h in (H_MM, -H_MM, H_MM / 2, -H_MM / 2)}
         d1 = (v[H_MM] - v[-H_MM]) / (2 * H_MM)
         d2 = (v[H_MM / 2] - v[-H_MM / 2]) / H_MM
         ref[k] = (4 * d2 - d1) / 3, np.abs(d2 - d1)           # Richardson; its size as an error scale
-    return L, rows, which, ref
-
-
-@pytest.fixture(scope="module", params=(2, 1), ids=("two-fibres", "one-fibre"))
-def case(request):
-    return reference(request.param)
+    old = jac_totals(L, rows, which, "float64", boundary=False, tilt=tilt)
+    return L, rows, which, ref, old
 
 
 @pytest.fixture(scope="module")
 def case2():
     """Two fibres only: the tests whose subject does not depend on the fibre layout."""
-    return reference(2)
+    L, rows, which, _, _ = reference(2, N_PR)
+    return L, rows, which
 
 
-def jac_totals(L, rows, which, dtype, boundary=True):
+def jac_totals(L, rows, which, dtype, boundary=True, tilt=False):
+    """d totals / d move [ensemble, source, direction] (one jacfwd over the three directions)."""
     et = tables(L.n_fibers)[1][dtype]
     nsub = nsub_of(rows)
-    out = {}
-    for k, e in DIRS.items():
-        e = jnp.asarray(e, dtype)
-        out[k] = np.asarray(jax.jacfwd(lambda a: totals(per_source(et, rows, nsub, a * e, boundary), which))(
-            jnp.asarray(0.0, dtype)), np.float64)
-    return out
+    f = lambda a: totals(per_source(et, rows, nsub, a, boundary, tilt=tilt), which)  # noqa: E731
+    return np.asarray(jax.jacfwd(f)(jnp.zeros(3, dtype)), np.float64)
 
 
-@pytest.mark.parametrize("dtype", DTYPES)
-def test_transverse_derivative_matches_the_continuous_model(case, dtype):
-    L, rows, which, ref = case
-    jac = jac_totals(L, rows, which, dtype)
-    old = jac_totals(L, rows, which, dtype, boundary=False)
+def check_against_reference(jac, old, ref, use, along=frozenset()):
     for i, ens in enumerate(MOVES):
-        for k in MOVES[ens]:
+        for k in use[ens]:
+            j = "xyz".index(k)
             fd, err = ref[k]
             # a chord moved along itself keeps its fibre light, but the fibre key phi swings by pi over ~|offset|
             # from the fibre axis, which the 0.1 mm substeps' interior (not boundary) derivative does not resolve
-            srcs = [s for s in range(3) if not (s == 2 and (ens, k) in ALONG)]
+            srcs = [s for s in range(3) if not (s == 2 and (ens, k) in along)]
             # the scale of the move: the largest reference derivative or boundary term over the sources, so a source
             # whose entry and exit terms nearly cancel (e.g. Cerenkov light under an odd table) is held to it
-            scale = max(max(abs(fd[i, s]), abs(jac[k][i, s] - old[k][i, s])) for s in srcs)
+            bt = jac[:, :, j] - old[:, :, j]
+            scale = max(max(abs(fd[i, s]), abs(bt[i, s])) for s in srcs)
             for s in srcs:
-                if max(abs(fd[i, s]), abs(jac[k][i, s] - old[k][i, s])) < 1e-5:    # e.g. a fibre never reached
+                if max(abs(fd[i, s]), abs(bt[i, s])) < 1e-5:    # e.g. a fibre never reached
                     continue
-                assert abs(jac[k][i, s] - fd[i, s]) < 0.03 * scale + 3 * err[i, s], (ens, k, s, jac[k][i, s],
-                                                                                      fd[i, s], old[k][i, s], scale)
+                assert abs(jac[i, s, j] - fd[i, s]) < 0.03 * scale + 3 * err[i, s], (ens, k, s, jac[i, s, j],
+                                                                                    fd[i, s], old[i, s, j], scale)
+
+
+TRANSVERSE = [pytest.param(2, "float32", N_PR, id="two-fibres-float32"),
+              pytest.param(2, "float64", N_PR, id="two-fibres-float64"),
+              pytest.param(1, "float64", N_PR, id="one-fibre-float64"),
+              pytest.param(1, "float32", N_PR, id="one-fibre-float32", marks=pytest.mark.slow)] + [
+    pytest.param(nf, dt, N_FULL, id=f"{lay}-{dt}-full", marks=pytest.mark.slow)
+    for nf, lay in ((2, "two-fibres"), (1, "one-fibre")) for dt in DTYPES]
+
+
+@pytest.mark.parametrize("nf, dtype, n", TRANSVERSE)
+def test_transverse_derivative_matches_the_continuous_model(nf, dtype, n):
+    L, rows, which, ref, old = reference(nf, n)
+    jac = jac_totals(L, rows, which, dtype)
+    check_against_reference(jac, old, ref, MOVES, ALONG)
     # the substep membership alone misses the boundary term: through the holes and the corners, at the strip end
     for ens, k in (("holes", "y"), ("corners", "y"), ("end", "z")):
-        i = list(MOVES).index(ens)
+        i, j = list(MOVES).index(ens), "xyz".index(k)
         fd = ref[k][0][i, 0]
-        assert abs(old[k][i, 0] - fd) > 0.5 * abs(fd), (ens, k, old[k][i, 0], fd)
+        assert abs(old[i, 0, j] - fd) > 0.5 * abs(fd), (ens, k, old[i, 0, j], fd)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_tilt_derivative_matches_the_continuous_model(dtype):
+    # moves of the end vector d (the u x grad phi part of the boundary term): across the hole and the corner, across
+    # the width, through the strip end
+    L, rows, which, ref, old = reference(2, N_PR, tilt=True)
+    check_against_reference(jac_totals(L, rows, which, dtype, tilt=True), old, ref, TILTS)
 
 
 def test_mean_time_derivative_matches_the_continuous_model(case2):
     # scintillation only (the mean time of one source does not depend on the photons per substep)
-    L, rows, which, _ = case2
+    L, rows, which = case2
     keep = np.isin(which[0], ("holes", "width"))
     r = subset({k: v[keep] for k, v in rows.items()}, 2)
     r["avg"] = np.c_[r["avg"][:, 0], np.zeros((len(r["slot"]), 2))]
     et = tables(2)[1]["float64"]
 
-    def mt(nsub, a, e, chunk=CHUNK):
+    def mt(nsub, a, e, chunk=CHUNK, boundary=True):
         o = EJ.expected_arrivals(et, dict(r, s=jnp.asarray(r["s"]) + a * jnp.asarray(e), nsub=nsub), len(nsub),
-                                 chunk=chunk, SB=EJ.capacity(nsub, chunk))
+                                 chunk=chunk, SB=EJ.capacity(nsub, chunk), boundary=boundary)
         return jnp.mean(o["mean_time"])
 
     for k in ("x", "y"):
         e = DIRS[k]
         nref = nsub_of(r, REF_FACTOR)
-        v = {h: float(mt(nref, h, e, 1 << 14)) for h in (H_MM, -H_MM, H_MM / 2, -H_MM / 2)}
+        v = {h: float(mt(nref, h, e, 1 << 14, False)) for h in (H_MM, -H_MM, H_MM / 2, -H_MM / 2)}
         d1 = (v[H_MM] - v[-H_MM]) / (2 * H_MM)
         d2 = (v[H_MM / 2] - v[-H_MM / 2]) / H_MM
         fd = (4 * d2 - d1) / 3
@@ -234,8 +267,8 @@ def test_mean_time_derivative_matches_the_continuous_model(case2):
 
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_values_do_not_change(case2, dtype):
-    L, rows, _, _ = case2
-    rows = subset(rows, 4)
+    L, rows, _ = case2
+    rows = subset(rows, 2)
     et = tables(2)[1][dtype]
     nsub = nsub_of(rows)
     R = len(nsub)
@@ -248,8 +281,8 @@ def test_values_do_not_change(case2, dtype):
 
 def test_histogram_carries_the_boundary_term(case2):
     # with a grid that holds every arrival, the histogram's total has the derivative of the counts
-    L, rows, _, _ = case2
-    rows = subset(rows, 8)
+    L, rows, _ = case2
+    rows = subset(rows, 4)
     et = tables(2)[1]["float64"]
     nsub = nsub_of(rows)
     R = len(nsub)
@@ -265,22 +298,100 @@ def test_histogram_carries_the_boundary_term(case2):
     np.testing.assert_allclose(j[1], j[0], rtol=1e-8)
 
 
-def test_reverse_mode_matches_forward_mode(case2):
-    L, rows, which, _ = case2
-    rows, which = subset(rows, 8), (which[0][::8], which[1][::8])
-    et = tables(2)[1]["float64"]
+def near_parallel_rows(n=8, seed=5):
+    """Chords nearly parallel to the side faces x = +-HT (d_x = +-1e-12 per mm of width), with attenuation of either
+    sign: their face crossings lie ~1e13 segment lengths away, where exp(-mu z) overflows."""
+    rng = np.random.default_rng(seed)
+    d = np.c_[np.where(np.arange(n) % 2, 1e-12, -1e-12), np.full(n, 2 * HW + 6), rng.normal(0, 5, n)]
+    s = np.c_[rng.uniform(-HT + 1, HT - 1, n), np.full(n, -HW - 3), rng.uniform(-600, 600, n)]
+    t0 = rng.uniform(0, 50, n)
+    return {"s": s, "d": d, "t0": t0, "t1": t0 + np.linalg.norm(d, axis=1) / 299.79, "beta": np.full(n, 0.99),
+            "theta": np.arccos(d[:, 2] / np.linalg.norm(d, axis=1)), "dev": np.ones(n),
+            "mu": np.where(np.arange(n) % 4 < 2, 1e-3, -1e-3), "avg": np.tile(AVG, (n, 1)), "slot": np.arange(n)}
+
+
+@pytest.mark.parametrize("dtype, interpolation", [("float32", "linear"), ("float64", "linear"),
+                                                  ("float64", "nearest")])
+def test_reverse_mode_is_finite_and_matches_forward_mode(case2, dtype, interpolation):
+    # with attenuation (mu != 0) and chords nearly parallel to a face: no masked crossing is read far outside its
+    # segment, so the gradient in s, d and mu is finite and agrees with forward mode
+    L, rows, which = case2
+    rows = subset(rows, 8)
+    extra = near_parallel_rows()
+    rows = {k: np.concatenate([rows[k], extra[k]]) for k in rows}
+    rows["slot"] = np.arange(len(rows["slot"]))
+    rows["mu"] = rows["mu"] + np.random.default_rng(3).uniform(-2e-4, 2e-4, len(rows["mu"]))
+    et = tables(2)[1][dtype]
     nsub = nsub_of(rows)
-    w = np.random.default_rng(2).uniform(0.5, 1.5, (len(MOVES), 3))
+    w = jnp.asarray(np.random.default_rng(2).uniform(0.5, 1.5, (3, len(nsub))), dtype)
 
-    def f(s, d):
-        r = dict(rows, s=s, d=d, nsub=nsub)
-        o = EJ.expected_arrivals(et, r, len(nsub), chunk=CHUNK, SB=EJ.capacity(nsub, CHUNK))
-        return jnp.sum(totals(o["source_counts"], which) * w)
+    def f(s, d, mu):
+        r = dict(rows, s=s, d=d, mu=mu, nsub=nsub)
+        o = EJ.expected_arrivals(et, r, len(nsub), chunk=CHUNK, SB=EJ.capacity(nsub, CHUNK),
+                                 interpolation=interpolation)
+        return jnp.sum(o["source_counts"] * w)
 
-    s, d = jnp.asarray(rows["s"]), jnp.asarray(rows["d"])
-    gs, gd = jax.grad(f, argnums=(0, 1))(s, d)
-    assert np.isfinite(np.asarray(gs)).all() and np.isfinite(np.asarray(gd)).all()
-    for k, e in DIRS.items():
-        e = jnp.asarray(e)
-        fwd = float(jax.jacfwd(lambda a: f(s + a * e, d))(0.0))
-        assert float(jnp.sum(gs * e)) == pytest.approx(fwd, rel=1e-8)
+    s, d, mu = (jnp.asarray(rows[k], dtype) for k in ("s", "d", "mu"))
+    assert np.isfinite(float(f(s, d, mu)))
+    gs, gd, gm = jax.grad(f, argnums=(0, 1, 2))(s, d, mu)
+    for g in (gs, gd, gm):
+        assert np.isfinite(np.asarray(g)).all()
+    fwd = np.asarray(jax.jacfwd(lambda a: f(s + a, d, mu))(jnp.zeros(3, dtype)), np.float64)
+    rev = np.asarray(gs, np.float64).sum(0)
+    np.testing.assert_allclose(rev, fwd, rtol=1e-8 if dtype == "float64" else 1e-3,
+                               atol=1e-6 * np.abs(fwd).max())
+
+
+def grazing_rows(cosines, n_dup=2):
+    """Chords across the width (along y) past the x > 0 rounded corners, at offsets from the corner centre where the
+    crossing cosine with the arc is ``cosines`` (sqrt(1 - rho^2) for an offset rho x CRAD), each crossing both corner
+    arcs (y > 0 and y < 0) and nothing else; ``n_dup`` copies at different z."""
+    c = np.repeat(np.asarray(cosines, np.float64), n_dup)
+    n = len(c)
+    rho = np.sqrt(1 - c ** 2)
+    d = np.c_[np.zeros(n), np.full(n, 2 * HW + 6), np.zeros(n)]
+    s = np.c_[HT - CRAD + rho * CRAD, np.full(n, -HW - 3), np.linspace(-500, 500, n)]
+    t0 = np.zeros(n)
+    return {"s": s, "d": d, "t0": t0, "t1": t0 + 0.2, "beta": np.full(n, 0.99), "theta": np.full(n, np.pi / 2),
+            "dev": np.ones(n), "mu": np.full(n, 2e-4), "avg": np.tile(AVG, (n, 1)), "slot": np.arange(n)}
+
+
+def test_near_tangent_crossings_are_dropped_the_same_in_every_dtype():
+    # cosines 4e-3 and 6e-3 (below TANGENT_COS = 1e-2) are dropped, 2e-2 and 1e-1 kept, in both dtypes; with a lower
+    # cutoff all are kept. The kept derivatives are finite and agree between the dtypes (roots about closest approach).
+    assert EJ.TANGENT_COS == 1e-2
+    rows = grazing_rows([4e-3, 6e-3, 2e-2, 1e-1])
+    nsub = nsub_of(rows)
+    R = len(nsub)
+    jac = {}
+    for dtype in DTYPES:
+        et = tables(2)[1][dtype]
+
+        def run(a, tc=EJ.TANGENT_COS):
+            return EJ.expected_arrivals(et, dict(rows, s=jnp.asarray(rows["s"], dtype) + a, nsub=nsub), R,
+                                        chunk=1 << 10, tangent_cos=tc)
+
+        o = run(jnp.zeros(3, dtype))
+        assert int(o["boundary_dropped"]) == 2 * 2 * 2, dtype          # 2 cosines x 2 copies x 2 arcs
+        assert int(run(jnp.zeros(3, dtype), 1e-3)["boundary_dropped"]) == 0, dtype
+        j = np.asarray(jax.jacfwd(lambda a: run(a)["counts"])(jnp.zeros(3, dtype)), np.float64)
+        assert np.isfinite(j).all(), dtype
+        g = jax.grad(lambda a: run(a)["counts"].sum())(jnp.zeros(3, dtype))
+        assert np.isfinite(np.asarray(g)).all(), dtype
+        jac[dtype] = j[:, 0]                                            # across the arcs (x)
+    kept = np.repeat([False, False, True, True], 2)
+    np.testing.assert_allclose(jac["float32"][kept], jac["float64"][kept], rtol=2e-2,
+                               atol=1e-3 * np.abs(jac["float64"]).max())
+
+
+def test_tables_that_stop_short_of_the_strip_are_refused():
+    L = smooth_table(2)
+    L.edges = dict(L.edges, y=np.linspace(-HW + 0.5, HW, 27))
+    et = EJ.ExpectedTable(L, "float64")
+    assert "y" in et.edge_gaps and "x" not in et.edge_gaps
+    rows = grazing_rows([0.5])
+    nsub = nsub_of(rows)
+    with pytest.raises(ValueError, match="stop short"):
+        EJ.expected_arrivals(et, dict(rows, nsub=nsub), len(nsub))
+    EJ.expected_arrivals(et, dict(rows, nsub=nsub), len(nsub), boundary=False)
+    assert not tables(2)[1]["float64"].edge_gaps

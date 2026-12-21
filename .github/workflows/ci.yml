@@ -30,7 +30,7 @@ jobs:
       - name: Test
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python -m pytest -q
+        run: python -m pytest -q --durations=25
 
   # Pinned to the jax/numpy versions mu2e-fastsim CI uses, so goldens do not drift.
   pytest-pinned:
@@ -50,7 +50,7 @@ jobs:
       - name: Test
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python -m pytest -q
+        run: python -m pytest -q --durations=25
 
   citation:
     name: citation metadata (CITATION.cff, .zenodo.json)
