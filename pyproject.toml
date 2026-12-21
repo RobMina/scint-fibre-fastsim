@@ -13,7 +13,7 @@ dependencies = ["numpy"]
 
 [project.optional-dependencies]
 jax = ["jax"]
-test = ["pytest", "jax", "hep-simlib @ git+https://github.com/RobMina/hep-simlib.git@18cd80e326313633ac9a800b5ad324dd3a8d276d"]
+test = ["pytest", "jax", "scipy", "hep-simlib @ git+https://github.com/RobMina/hep-simlib.git@18cd80e326313633ac9a800b5ad324dd3a8d276d"]
 # response.expected_jax (expected arrivals through hepsimlib.expected.TableResponse)
 expected = ["jax", "hep-simlib @ git+https://github.com/RobMina/hep-simlib.git@18cd80e326313633ac9a800b5ad324dd3a8d276d"]
 # validation/nova_cell and benchmarks/nova_cell: the scorer (hep-simbench, pinned) and JAX
