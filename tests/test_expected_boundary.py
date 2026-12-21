@@ -1,11 +1,11 @@
 """Expected mode: the derivative in the segment position holds the boundary term of the substep membership (fibre
 holes, rounded corners, strip faces and ends, fibre discs), and the values do not change.
 
-The reference is the continuous model behind the substep sum: the same kernel with substeps 5 times finer and no boundary
-term (``boundary=False``: the values only), differenced over a large step (central differences at h and h/2,
+The reference is the continuous model behind the substep sum: the same kernel with substeps 5 times finer and no
+boundary term (``boundary=False``: the values only), differenced over a large step (central differences at h and h/2,
 Richardson-extrapolated) and summed over many crossings per ensemble, so one substep crossing a boundary is a small part
-of the difference. Each ensemble is skewed about what it
-crosses (a hole, a corner, a side face, a strip end), so a transverse move changes the light it collects."""
+of the difference. Each ensemble is skewed about what it crosses (a hole, a corner, a side face, a strip end), so a
+transverse move changes the light it collects."""
 from __future__ import annotations
 
 from functools import lru_cache
@@ -32,7 +32,8 @@ DIRS = {"x": (1.0, 0.0, 0.0), "y": (0.0, 1.0, 0.0), "z": (0.0, 0.0, 1.0)}
 # what each ensemble's transverse (or, for "end", longitudinal) moves cross
 MOVES = {"holes": ("x", "y"), "corners": ("y",), "width": ("x", "y"), "end": ("z",)}
 ALONG = {("holes", "x"), ("width", "y")}            # moves along the chords themselves
-# the tilts (moves of the end d) each ensemble's check uses: across the hole or corner, across the width, through the end
+# the tilts (moves of the end vector d) each ensemble's check uses: across the hole or corner, across the width,
+# through the end
 TILTS = {"holes": ("y",), "corners": ("y",), "width": ("x",), "end": ("z",)}
 N_PR, N_FULL = 40, 80               # crossings per ensemble: pull-request CI, nightly (slow)
 
