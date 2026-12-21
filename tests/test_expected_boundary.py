@@ -1,7 +1,7 @@
 """Expected mode: the derivative in the segment position holds the boundary term of the substep membership (fibre
 holes, rounded corners, strip faces and ends, fibre discs), and the values do not change.
 
-The reference is the continuous model behind the substep sum: the same kernel with substeps 5 times finer and no
+The reference is the continuous model behind the substep sum: the same kernel with substeps 10 times finer and no
 boundary term (``boundary=False``: the values only), differenced over a large step (central differences at h and h/2,
 Richardson-extrapolated) and summed over many crossings per ensemble, so one substep crossing a boundary is a small part
 of the difference. Each ensemble is skewed about what it crosses (a hole, a corner, a side face, a strip end), so a
@@ -24,7 +24,7 @@ DTYPES = ("float32", "float64")
 HT, HW, HL = 9.64, 25.42, 1000.0
 FSEP, HRX, HRY, FRAD, CRAD = 26.0, 2.0, 1.0, 0.7, 1.75
 SUBSTEP_MM = 0.1                    # the Mu2e substep length
-REF_FACTOR = 5                      # the reference's substeps are this much finer
+REF_FACTOR = 10                     # the reference's substeps are this much finer
 H_MM = 0.3                          # the reference's large step (and h / 2)
 CHUNK = 1 << 12
 AVG = (2.0e5, 5.0e4, 5.0e4)         # photons per row and source: above half a photon per substep in the reference
@@ -197,9 +197,13 @@ def check_against_reference(jac, old, ref, use, along=frozenset()):
             # from the fibre axis, which the 0.1 mm substeps' interior (not boundary) derivative does not resolve
             srcs = [s for s in range(3) if not (s == 2 and (ens, k) in along)]
             # the scale of the move: the largest reference derivative or boundary term over the sources, so a source
-            # whose entry and exit terms nearly cancel (e.g. Cerenkov light under an odd table) is held to it
+            # whose entry and exit terms nearly cancel (e.g. Cerenkov light under an odd table) is held to it. A move
+            # along the chords (ends on the faces) has a near-zero derivative by symmetry, and the reference's ends
+            # cross the faces substep by substep: it is held to the scale of the ensemble's moves.
             bt = jac[:, :, j] - old[:, :, j]
-            scale = max(max(abs(fd[i, s]), abs(bt[i, s])) for s in srcs)
+            moves = [(k2, s) for k2 in use[ens] for s in srcs] if (ens, k) in along else [(k, s) for s in srcs]
+            scale = max(max(abs(ref[k2][0][i, s]), abs(jac[i, s, "xyz".index(k2)] - old[i, s, "xyz".index(k2)]))
+                        for k2, s in moves)
             for s in srcs:
                 if max(abs(fd[i, s]), abs(bt[i, s])) < 1e-5:    # e.g. a fibre never reached
                     continue

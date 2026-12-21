@@ -187,7 +187,8 @@ def test_expected_arrivals_gradients(closure, dtype):
         # p: (yield scale, attenuation shift [1/m], extra delay [ns/m], photon-number scale)
         r = dict(rows, dev=jnp.asarray(rows["dev"]) * p[0], mu=jnp.full(R, 1e-3) * p[1],
                  kdel=jnp.full(R, 1e-3) * p[2], avg=jnp.asarray(rows["avg"]) * p[3])
-        o = EJ.expected_arrivals(et, r, nslots, interpolation="linear", chunk=1 << 12, SB=SB)
+        # boundary=False: the boundary term adds nothing to the derivatives in these parameters (only in s and d)
+        o = EJ.expected_arrivals(et, r, nslots, interpolation="linear", chunk=1 << 12, SB=SB, boundary=False)
         return jnp.sum(jnp.asarray(w, o["counts"].dtype) * (o["counts"] + 0.1 * o["mean_time"]))
 
     check_gradient(f, np.array([1.0, 0.2, 0.5, 1.0]), dtype=dtype).assert_ok()
