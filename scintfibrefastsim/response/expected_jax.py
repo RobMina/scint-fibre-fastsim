@@ -183,9 +183,13 @@ class ExpectedTable:
             mean={k: dict(yield_=v._yield, cdf=v._cdf, delay_edges=v.delay_edges) for k, v in self.mean.items()},
             edges={k: jnp.asarray(np.asarray(v, np.float64), dtype) for k, v in L.edges.items()})
         self._kernels = {}
-        # where the table's edges stop short of the strip (the boundary terms assume the faces are the boundary)
+        # where the table's edges stop short of the strip (the boundary terms assume the faces are the boundary). The
+        # fibre radius axis may end inside the fibre (e.g. at the core, as the Mu2e tables do): fibre light then stops at
+        # that edge, and the fibre boundary term sits on it (``boundary_const``: the strip constants with that radius).
         hT, hW, hL, _, _, _, frad, _ = self.const
-        need = {"x": (0.0, hT), "y": (-hW, hW), "z": (-hL, hL), "r": (0.0, frad)}
+        r_max = min(frad, float(L.edges["r"][-1])) if "r" in L.edges else frad
+        self.boundary_const = self.const[:6] + (r_max,) + self.const[7:]
+        need = {"x": (0.0, hT), "y": (-hW, hW), "z": (-hL, hL), "r": (0.0, r_max)}
         self.edge_gaps = {k: (float(L.edges[k][0]) - lo, hi - float(L.edges[k][-1])) for k, (lo, hi) in need.items()
                           if k in L.edges and (float(L.edges[k][0]) - lo > EDGE_TOL_MM
                                                or hi - float(L.edges[k][-1]) > EDGE_TOL_MM)}
@@ -539,7 +543,7 @@ def _kernel(et, SB, n_slots, chunk, interpolation, with_hist, hist_sources=TABLE
         dropped = jnp.zeros((), jnp.int64)
         if boundary:
             # one zero-weight point per crossing of a region boundary, carrying the Leibniz term in its tangent
-            groups, dropped = _boundaries(rows, const, dtype, tangent_cos)
+            groups, dropped = _boundaries(rows, et.boundary_const, dtype, tangent_cos)
             for group, (U, V, BT, YC) in groups.items():
                 srcs = ("scint", "ckscint") if group == "scint" else ("ckfiber",)
                 B = U.shape[1]
@@ -611,8 +615,9 @@ def expected_arrivals(et, rows, n_slots, *, t_ref=None, grid=None, interpolation
     (rounded corners) scintillator and ``2 + 2 x fibres`` fibre crossing points per row (zero weight, no change to the
     values). Their cost is per row: about 6 % on rows of a few hundred substeps, more than the substeps themselves on
     rows of ~10 (short simulation steps), so a caller that needs no position derivatives should turn it off.
-    It requires table edges that cover the strip (|x| to the face, y across the width, z over the length, the fibre
-    radius; ``ExpectedTable.edge_gaps`` lists any shortfall), as every table built by ``core`` does.
+    It requires table edges that cover the strip (|x| to the face, y across the width, z over the length;
+    ``ExpectedTable.edge_gaps`` lists any shortfall), as every table built by ``core`` does. A fibre radius axis that
+    ends inside the fibre (at the core) is allowed: the fibre light ends at that edge, and so does its boundary term.
     ``tangent_cos``: crossings closer to tangent than this cosine carry no boundary term; ``boundary_dropped`` counts
     them (section comment above ``_boundaries``).
 

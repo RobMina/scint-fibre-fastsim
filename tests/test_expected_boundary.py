@@ -387,3 +387,41 @@ def test_tables_that_stop_short_of_the_strip_are_refused():
     with pytest.raises(ValueError, match="stop short"):
         EJ.expected_arrivals(et, dict(rows, nsub=nsub), len(nsub))
     assert not tables(2)[1]["float64"].edge_gaps
+    # a fibre radius axis that ends at the core is no gap: the fibre light (and its boundary term) ends there
+    L = smooth_table(2)
+    L.edges = dict(L.edges, r=np.linspace(0, R_CORE, 4))
+    et = EJ.ExpectedTable(L, "float64")
+    assert not et.edge_gaps and et.boundary_const[6] == R_CORE and et.const[6] == FRAD
+
+
+R_CORE = 0.6                        # a fibre radius axis that ends inside the fibre (the Mu2e tables end at the core)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_fibre_boundary_sits_on_the_table_core_edge(dtype):
+    # fibre light stops at the table's last radius bin edge, so the fibre boundary term is the crossing of that circle:
+    # across the fibres (through the thickness, moved in y; across the width, moved in x), against the reference
+    L = smooth_table(2)
+    L.edges = dict(L.edges, r=np.linspace(0, R_CORE, 4))
+    ets = {dt: EJ.ExpectedTable(L, dt) for dt in DTYPES}
+    rows, ens, sign = ensembles(2, N_PR)
+    off = np.where(ens == "holes", rows["s"][:, 1] + 0.5 * rows["d"][:, 1] - np.sign(rows["s"][:, 1]) * FSEP / 2,
+                   rows["s"][:, 0] + 0.5 * rows["d"][:, 0])
+    keep = (np.isin(ens, ("holes", "width")) & ((np.abs(off) > FRAD + H_MM + 0.05) | (off > -(R_CORE - H_MM - 0.05))))
+    rows = {k: v[keep] for k, v in rows.items()}
+    rows["slot"] = np.arange(int(keep.sum()))
+    which = (ens[keep], sign[keep])
+    nref = nsub_of(rows, REF_FACTOR)
+    for i, ens_k, k in ((0, "holes", "y"), (2, "width", "x")):
+        e = np.asarray(DIRS[k])
+        v = {h: np.asarray(totals(per_source(ets["float64"], rows, nref, h * e, boundary=False, chunk=1 << 14),
+                                  which))[i, 2] for h in (H_MM, -H_MM, H_MM / 2, -H_MM / 2)}
+        d1 = (v[H_MM] - v[-H_MM]) / (2 * H_MM)
+        d2 = (v[H_MM / 2] - v[-H_MM / 2]) / H_MM
+        fd, err = (4 * d2 - d1) / 3, abs(d2 - d1)
+        nsub = nsub_of(rows)
+        jac = float(jax.jacfwd(lambda a: totals(per_source(ets[dtype], rows, nsub, a * jnp.asarray(e, dtype)),
+                                                which)[i, 2])(jnp.asarray(0.0, dtype)))
+        assert abs(jac - fd) < 0.03 * abs(fd) + 3 * err + 1e-6, (ens_k, k, jac, fd, err)
+    assert not tables(2)[1]["float64"].edge_gaps
