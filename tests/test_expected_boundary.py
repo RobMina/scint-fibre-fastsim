@@ -384,6 +384,52 @@ def test_near_tangent_crossings_keep_their_full_term_in_every_dtype():
     np.testing.assert_allclose(part["float32"], part["float64"], rtol=5e-2)
 
 
+def test_segment_end_on_a_face_counts_half():
+    # chords from inside (x = 0, y = 0: between the holes) to the face x = +HT, moved along x. The frozen segment's light
+    # has a kink there (the end leaves the strip one way, not the other); the half-weight end term gives the symmetric
+    # derivative, which central differences of the same rows (finer substeps) measure. Weight 0 or 1 would be off by
+    # about g(face) / 2, more than the derivative itself here.
+    n = 6
+    s = np.c_[np.zeros(n), np.zeros(n), np.linspace(-500, 500, n)]
+    d = np.c_[np.full(n, HT), np.zeros(n), np.zeros(n)]
+    t0 = np.zeros(n)
+    rows = {"s": s, "d": d, "t0": t0, "t1": t0 + HT / 299.79, "beta": np.full(n, 0.99),
+            "theta": np.full(n, np.pi / 2), "dev": np.ones(n), "mu": np.zeros(n), "avg": np.tile(AVG, (n, 1)),
+            "slot": np.arange(n)}
+    et = tables(2)[1]["float64"]
+    ex = np.array([1.0, 0.0, 0.0])
+    nref = nsub_of(rows, REF_FACTOR)
+    v = {h: np.asarray(per_source(et, rows, nref, h * ex, boundary=False, chunk=1 << 14))[:2] for h in (H_MM, -H_MM)}
+    fd = (v[H_MM] - v[-H_MM]) / (2 * H_MM)                     # scintillation and scintillator Cerenkov [2, n]
+    nsub = nsub_of(rows)
+
+    def jac(boundary):
+        f = lambda a: per_source(et, rows, nsub, a * ex, boundary)[:2]  # noqa: E731
+        return np.asarray(jax.jacfwd(f)(jnp.zeros((), jnp.float64)), np.float64)
+
+    jb, jn = jac(True), jac(False)
+    np.testing.assert_allclose(jb, fd, rtol=0.1)
+    assert np.all(np.abs(jb - jn) > 0.3 * np.abs(fd))           # the end term is resolved, not a rounding
+
+
+def test_one_fibre_layout_runs_in_both_dtypes():
+    # the one-fibre paths (a central fibre, fsep = 0) in pull-request CI: values unchanged by the boundary term,
+    # position derivatives finite and the same in both dtypes (the slow tier checks them against the reference)
+    rows, _, _ = ensembles(1, 8)
+    nsub = nsub_of(rows)
+    ets = tables(1)[1]
+    plain = np.asarray(per_source(ets["float64"], rows, nsub, jnp.zeros(3), boundary=False))
+    jac = {}
+    for dtype in DTYPES:
+        f = lambda a, et=ets[dtype]: (per_source(et, rows, nsub, a),) * 2  # noqa: E731
+        j, val = jax.jacfwd(f, has_aux=True)(jnp.zeros(3, dtype))
+        np.testing.assert_allclose(np.asarray(val, np.float64), plain, rtol=1e-5 if dtype == "float32" else 1e-12,
+                                   atol=1e-7 * np.abs(plain).max())
+        jac[dtype] = np.asarray(j, np.float64)
+        assert np.isfinite(jac[dtype]).all(), dtype
+    np.testing.assert_allclose(jac["float32"], jac["float64"], rtol=2e-2, atol=1e-3 * np.abs(jac["float64"]).max())
+
+
 def test_tables_that_stop_short_of_the_strip_are_refused():
     L = smooth_table(2)
     L.edges = dict(L.edges, y=np.linspace(-HW + 0.5, HW, 27))

@@ -536,14 +536,15 @@ def _kernel(et, SB, n_slots, chunk, interpolation, with_hist, hist_sources=TABLE
                 srcs = ("scint", "ckscint") if group == "scint" else ("ckfiber",)
                 B = U.shape[1]
                 n = R * B
-                nb = -(-n // chunk)
-                pad = nb * chunk - n
+                bc = min(chunk, 1 << int(np.ceil(np.log2(max(n, 1)))))     # few rows: no scan over a full chunk
+                nb = -(-n // bc)
+                pad = nb * bc - n
                 U, V, BT = (jnp.pad(a.reshape(-1), (0, pad)) for a in (U, V, BT))
                 RI = jnp.pad(jnp.repeat(jnp.arange(R), B), (0, pad))
                 COL = jnp.pad(jnp.tile(jnp.arange(B), R), (0, pad))
 
-                def bbody(carry, c, U=U, V=V, BT=BT, RI=RI, COL=COL, YC=YC, srcs=srcs):
-                    idx = c * chunk + jnp.arange(chunk)
+                def bbody(carry, c, U=U, V=V, BT=BT, RI=RI, COL=COL, YC=YC, srcs=srcs, bc=bc):
+                    idx = c * bc + jnp.arange(bc)
                     ri, u, use, bt = RI[idx], U[idx], V[idx], BT[idx]
                     p = rows["s"][ri] + rows["d"][ri] * u[:, None]
                     x, y, z = p[:, 0], p[:, 1], p[:, 2]
