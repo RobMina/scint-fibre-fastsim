@@ -354,31 +354,34 @@ def grazing_rows(cosines, n_dup=2):
             "dev": np.ones(n), "mu": np.full(n, 2e-4), "avg": np.tile(AVG, (n, 1)), "slot": np.arange(n)}
 
 
-def test_near_tangent_crossings_are_dropped_the_same_in_every_dtype():
-    # cosines 4e-3 and 6e-3 (below TANGENT_COS = 1e-2) are dropped, 2e-2 and 1e-1 kept, in both dtypes; with a lower
-    # cutoff all are kept. The kept derivatives are finite and agree between the dtypes (roots about closest approach).
-    assert EJ.TANGENT_COS == 1e-2
-    rows = grazing_rows([4e-3, 6e-3, 2e-2, 1e-1])
+def test_near_tangent_crossings_keep_their_full_term_in_every_dtype():
+    # no cutoff: across the corner arcs the boundary term is nsub g rho / (|d| cos) (the Leibniz factor 1 / |dphi/du|),
+    # so at one z it scales like rho / cos down to cosine 4e-3; finite, and float32 agrees with float64 (roots about the
+    # closest approach). The interior part (boundary=False) is taken from float64 alone (one compile fewer).
+    cos = np.array([4e-3, 6e-3, 2e-2, 1e-1])
+    rows = grazing_rows(cos, n_dup=1)
+    rows["s"][:, 2] = 0.0                               # one z: the light read at the crossings is the same for all
     nsub = nsub_of(rows)
     R = len(nsub)
-    jac = {}
-    for dtype in DTYPES:
+
+    def jac(dtype, boundary):
         et = tables(2)[1][dtype]
 
-        def run(a, tc=EJ.TANGENT_COS):
-            o = EJ.expected_arrivals(et, dict(rows, s=jnp.asarray(rows["s"], dtype) + a, nsub=nsub), R,
-                                     chunk=1 << 10, tangent_cos=tc)
-            return o["counts"], o["boundary_dropped"]
+        def run(a):
+            return EJ.expected_arrivals(et, dict(rows, s=jnp.asarray(rows["s"], dtype) + a, nsub=nsub), R,
+                                        chunk=1 << 10, boundary=boundary)["counts"]
+        return np.asarray(jax.jacfwd(run)(jnp.zeros(3, dtype)), np.float64)[:, 0]      # across the arcs (x)
 
-        j, dropped = jax.jacfwd(run, has_aux=True)(jnp.zeros(3, dtype))
-        assert int(dropped) == 2 * 2 * 2, dtype                        # 2 cosines x 2 copies x 2 arcs
-        j = np.asarray(j, np.float64)
+    interior = jac("float64", False)
+    part = {}
+    for dtype in DTYPES:
+        j = jac(dtype, True)
         assert np.isfinite(j).all(), dtype
-        jac[dtype] = j[:, 0]                                            # across the arcs (x)
-    assert int(run(jnp.zeros(3, dtype), 1e-3)[1]) == 0
-    kept = np.repeat([False, False, True, True], 2)
-    np.testing.assert_allclose(jac["float32"][kept], jac["float64"][kept], rtol=2e-2,
-                               atol=1e-3 * np.abs(jac["float64"]).max())
+        part[dtype] = j - interior
+    scaled = part["float64"] * cos / np.sqrt(1 - cos ** 2)
+    np.testing.assert_allclose(scaled, scaled[-1], rtol=2e-2)
+    assert abs(part["float64"][0]) > 20 * abs(part["float64"][-1])
+    np.testing.assert_allclose(part["float32"], part["float64"], rtol=5e-2)
 
 
 def test_tables_that_stop_short_of_the_strip_are_refused():
