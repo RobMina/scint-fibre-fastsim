@@ -1,6 +1,6 @@
 # Nightly (and on demand): the full matrix that pull-request CI (ci.yml) trims to Python 3.13 with the pinned
 # jax/numpy and Python 3.10: Python 3.10-3.13 with the latest jax/numpy each resolves, and the pinned leg (the
-# jax/numpy versions mu2e-fastsim CI uses) on Python 3.12.
+# jax/numpy versions mu2e-fastsim CI uses) on Python 3.12, with the tests marked slow (--runslow).
 name: nightly
 on:
   schedule:
@@ -42,4 +42,4 @@ jobs:
       - name: Test
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python -m pytest -q
+        run: python -m pytest -q --runslow --durations=25

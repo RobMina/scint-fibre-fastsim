@@ -121,9 +121,10 @@ def closure():
 
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_nearest_expected_arrivals_are_the_sampled_mean(closure, dtype):
+    # values only: boundary=False (the boundary term changes derivatives, never values; test_expected_boundary.py)
     L, rows, nslots, cnt, ts = closure
     et = EJ.ExpectedTable(L, dtype)
-    out = EJ.expected_arrivals(et, rows, nslots, interpolation="nearest", chunk=1 << 12)
+    out = EJ.expected_arrivals(et, rows, nslots, interpolation="nearest", chunk=1 << 12, boundary=False)
     e = np.asarray(out["counts"], np.float64)
     m, se = cnt.mean(0), cnt.std(0) / np.sqrt(len(cnt)) + 1e-9
     pull = (m - e) / se
@@ -143,8 +144,8 @@ def test_nearest_expected_arrivals_are_the_sampled_mean(closure, dtype):
 @pytest.mark.filterwarnings("error::FutureWarning")
 def test_float32_matches_float64(closure):
     L, rows, nslots, _, _ = closure
-    o64 = EJ.expected_arrivals(EJ.ExpectedTable(L, "float64"), rows, nslots, interpolation="linear", chunk=1 << 12)
-    o32 = EJ.expected_arrivals(EJ.ExpectedTable(L, "float32"), rows, nslots, interpolation="linear", chunk=1 << 12)
+    o64, o32 = (EJ.expected_arrivals(EJ.ExpectedTable(L, dt), rows, nslots, interpolation="linear", chunk=1 << 12,
+                                     boundary=False) for dt in ("float64", "float32"))
     assert o32["counts"].dtype == jnp.float32
     assert np.allclose(np.asarray(o32["counts"], np.float64), np.asarray(o64["counts"]), rtol=1e-4, atol=1e-6)
     assert np.allclose(np.asarray(o32["mean_time"], np.float64), np.asarray(o64["mean_time"]), atol=1e-3)
@@ -153,8 +154,8 @@ def test_float32_matches_float64(closure):
 def test_linear_differs_little_from_nearest_and_is_smooth(closure):
     L, rows, nslots, _, _ = closure
     et = EJ.ExpectedTable(L, "float64")
-    near = np.asarray(EJ.expected_arrivals(et, rows, nslots, interpolation="nearest", chunk=1 << 12)["counts"])
-    lin = np.asarray(EJ.expected_arrivals(et, rows, nslots, interpolation="linear", chunk=1 << 12)["counts"])
+    near, lin = (np.asarray(EJ.expected_arrivals(et, rows, nslots, interpolation=i, chunk=1 << 12,
+                                                 boundary=False)["counts"]) for i in ("nearest", "linear"))
     assert np.all(np.isfinite(lin)) and np.all(lin >= 0)
     # random per-bin probabilities: interpolation moves a slot by tens of percent at most, the total by less
     assert abs(lin.sum() / near.sum() - 1) < 0.15
@@ -164,7 +165,7 @@ def test_histogram_holds_every_arrival(closure):
     L, rows, nslots, _, _ = closure
     et = EJ.ExpectedTable(L, "float64")
     edges = np.arange(-5.0, 120.0, 1.0)
-    out = EJ.expected_arrivals(et, rows, nslots, interpolation="nearest", chunk=1 << 12,
+    out = EJ.expected_arrivals(et, rows, nslots, interpolation="nearest", chunk=1 << 12, boundary=False,
                                grid=(jnp.zeros(nslots), jnp.asarray(edges)))
     h = np.asarray(out["hist"])
     assert np.allclose(h.sum(1), np.asarray(out["counts"]), rtol=1e-9, atol=1e-9)
@@ -186,7 +187,8 @@ def test_expected_arrivals_gradients(closure, dtype):
         # p: (yield scale, attenuation shift [1/m], extra delay [ns/m], photon-number scale)
         r = dict(rows, dev=jnp.asarray(rows["dev"]) * p[0], mu=jnp.full(R, 1e-3) * p[1],
                  kdel=jnp.full(R, 1e-3) * p[2], avg=jnp.asarray(rows["avg"]) * p[3])
-        o = EJ.expected_arrivals(et, r, nslots, interpolation="linear", chunk=1 << 12, SB=SB)
+        # boundary=False: the boundary term adds nothing to the derivatives in these parameters (only in s and d)
+        o = EJ.expected_arrivals(et, r, nslots, interpolation="linear", chunk=1 << 12, SB=SB, boundary=False)
         return jnp.sum(jnp.asarray(w, o["counts"].dtype) * (o["counts"] + 0.1 * o["mean_time"]))
 
     check_gradient(f, np.array([1.0, 0.2, 0.5, 1.0]), dtype=dtype).assert_ok()
@@ -245,7 +247,8 @@ def test_float32_times_far_from_the_origin(closure):
     rr = dict(rows, t0=rows["t0"] + T0, t1=rows["t1"] + T0)
     t_ref = np.full(nslots, T0)
     grid = (t_ref, np.arange(0.0, 129.0))
-    out = {dt: EJ.expected_arrivals(EJ.ExpectedTable(L, dt), rr, nslots, t_ref=t_ref, grid=grid, chunk=1 << 12)
+    out = {dt: EJ.expected_arrivals(EJ.ExpectedTable(L, dt), rr, nslots, t_ref=t_ref, grid=grid, chunk=1 << 12,
+                                    boundary=False)
            for dt in DTYPES}
     ok = np.asarray(out["float64"]["counts"]) > 0
     dt_ns = np.asarray(out["float32"]["mean_time"]) - np.asarray(out["float64"]["mean_time"])
