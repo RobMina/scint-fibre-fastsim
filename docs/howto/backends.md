@@ -48,6 +48,11 @@ the per-(deposit, sensor) segments with their photon numbers (`arrivals` module 
 to a strip's sensors, channel numbering and status masks stay in the experiment package. The twins refuse what they
 do not cover: SiPM trap afterpulses, and tables with a nonzero fibre decay time.
 
+`sipm_pixel_jax.simulate(..., recovery=False)` is an opt-in approximation for speed: every hit lands on a fully
+recovered pixel (one PE, no saturation), which removes the sort into pixel streams and the scan over
+recovery. The photon pixels, cross-talk and draws are the same as with recovery, so the two agree hit for hit
+wherever no pixel is hit twice.
+
 ## NOvA APD + front end
 
 Three forms share `APDParams` (QE, ADC per photoelectron, excess noise, noise, threshold, shaping, clock phase,

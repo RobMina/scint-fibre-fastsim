@@ -178,6 +178,86 @@ def test_stream_split_equals_single_table(dtype):
         assert np.array_equal(np.asarray(ref[k]), np.asarray(r[k])), k
 
 
+def _device_args(SJ, jnp, jax, slot, t, pmap, cfg, dtype, seed):
+    n = len(slot)
+    NB, Ms, Ntot, q_ct = SJ.device_buckets(n, cfg)
+    return (jnp.asarray(np.pad(slot, (0, NB - n))), jnp.asarray(np.pad(t, (0, NB - n))), jnp.arange(NB) < n,
+            jax.random.PRNGKey(seed), SJ.photon_cdf(pmap, dtype), pmap.shape[1], jnp.asarray(SJ.dead_mask(cfg)), q_ct,
+            cfg.overvoltage, cfg.time_constant, cfg.p1, cfg.p2, cfg.capacitance, NB, *Ms, Ntot)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_no_recovery_equals_the_pixel_model_when_no_pixel_is_hit_twice(dtype):
+    """recovery=False (approximation): with one photon per SiPM and no cross-talk no pixel is hit twice, so every
+    output equals the pixel model's, bit for bit (same draws; dead pixels still never fire)."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from scintfibrefastsim.backends import sipm_pixel_jax as SJ
+    cfg = SP.SiPMConfig(cross_talk=0.0)
+    n = 3000
+    rng = np.random.default_rng(5)
+    args = _device_args(SJ, jnp, jax, np.arange(n), rng.uniform(0, 300, n), np.ones((40, 40)), cfg, dtype, 11)
+    ref = SJ.device_sipm(*args, SJ.STREAM_L, SJ.LONG_SL, SJ.LONG_LL, 40, 40, dtype=dtype)
+    nr = SJ.device_sipm(*args, SJ.STREAM_L, SJ.LONG_SL, SJ.LONG_LL, 40, 40, recovery=False, dtype=dtype)
+    assert np.asarray(nr["charge"]).dtype == np.dtype(dtype)
+    f = np.asarray(ref["fired"])
+    p = cfg.p_fire(cfg.overvoltage) * (1 - len(cfg.inactive) / 1600)
+    assert abs(f.sum() / n - p) < 5 * np.sqrt(p * (1 - p) / n)
+    for k in ("fired", "slot", "time", "root"):
+        assert np.array_equal(np.asarray(ref[k]), np.asarray(nr[k])), k
+    for k in ("charge", "pe"):
+        assert np.array_equal(np.asarray(ref[k])[f], np.asarray(nr[k])[f]), k
+    assert not bool(nr["overflow"]) and int(nr["n_long_streams"]) == 0
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_no_recovery_fires_every_hit_the_pixel_model_fires(dtype):
+    """recovery=False on a shared-pixel workload with cross-talk: from the same draws, every hit the pixel model fires
+    fires too (p_fire(overvoltage) >= p_fire(recovered voltage), so the active set only grows), each fired hit is one
+    full PE, and the extra charge is small at this occupancy."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from scintfibrefastsim.backends import sipm_pixel_jax as SJ
+    cfg = SP.SiPMConfig(cross_talk=0.1)
+    chan, t, _, pmap = _workload(4)
+    args = _device_args(SJ, jnp, jax, chan, t, pmap, cfg, dtype, 13)
+    ref = SJ.device_sipm(*args, SJ.STREAM_L, SJ.LONG_SL, SJ.LONG_LL, 40, 40, dtype=dtype)
+    nr = SJ.device_sipm(*args, SJ.STREAM_L, SJ.LONG_SL, SJ.LONG_LL, 40, 40, recovery=False, dtype=dtype)
+    assert not bool(ref["overflow"]) and not bool(nr["overflow"])
+    fr, fn = np.asarray(ref["fired"]), np.asarray(nr["fired"])
+    assert np.all(fn[fr])
+    assert np.allclose(np.asarray(nr["pe"])[fn], 1.0)
+    pr, pn = np.asarray(ref["pe"])[fr].sum(), np.asarray(nr["pe"])[fn].sum()
+    assert pr > 1000 and 1.0 <= pn / pr < 1.1, (pr, pn)
+
+
+def test_no_recovery_reaches_the_kernel_through_run_and_simulate():
+    """simulate(recovery=False) hands recovery=False to its run hook; run_device_sipm hands it to its device hook
+    (and nothing when recovery is on, so the default call is unchanged)."""
+    jax = pytest.importorskip("jax")
+    from scintfibrefastsim.backends import sipm_pixel_jax as SJ
+    seen = []
+
+    def device(*args, pixel_override=None, **kw):
+        seen.append(kw)
+        return {"stream_overflow": False}
+
+    SJ.run_device_sipm(("a",), SP.SiPMConfig(), recovery=False, device=device)
+    SJ.run_device_sipm(("a",), SP.SiPMConfig(), device=device)
+    assert seen == [{"recovery": False}, {}]
+    got = []
+
+    def run(args, cfg, **kw):
+        got.append(kw)
+        return SJ.run_device_sipm(args, cfg, **kw)
+
+    chan, t, ph, pmap = _workload(6, 20)
+    cfg = SP.SiPMConfig()
+    a = SJ.simulate(chan, t, ph, pmap, cfg, np.random.default_rng(0), jax.random.PRNGKey(2), run=run, recovery=False)
+    assert got and all(k == {"recovery": False} for k in got)
+    assert np.allclose(a["pe"], 1.0) and len(a["pe"]) > 0
+
+
 def test_backend_runs_the_pixel_model():
     from scintfibrefastsim.backends import Arrival, bind_sipm_pixel
     out = bind_sipm_pixel().detect([Arrival(time_ns=10.0 + i, channel=i % 3, energy_eV=2.5) for i in range(300)],
