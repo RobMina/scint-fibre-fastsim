@@ -32,7 +32,12 @@ The first eleven (``WEIGHT_PARAMS``) change the expected counts; the last five (
 Every probability must stay in [0, 1] (a quantum yield or efficiency scaled above 1 is not a probability; nothing
 clips). Decisions with probability 0 at theta0 cannot be reweighted (no reflector at theta0: refl_reflector has no
 effect). A model built without ``materials.model`` knobs takes y11_scale and tio2_scale as factors relative to its
-tables (generating value 1).
+tables (generating value 1), and its whole Y11 table scales with y11_scale (y11_short_scale then does nothing).
+
+Exactness and the inherited lobe flag: with transport rough_reflection "stale" (the Geant4 behaviour) a photon's rough
+fiber/air reflections can use a flag left by the photon before it in the same lane, whose fate depends on the
+parameters. The weights are exact given that flag; ``PathRecord.stale_fraction`` is the fraction of records whose
+path used it (the records that may carry this residual dependence). With "lobe" or "lambert" the weights are exact.
 
 Arrival times, two ways:
 
@@ -63,7 +68,7 @@ PARAMS = WEIGHT_PARAMS + TIME_PARAMS
 TABLES = ("abs_psppo", "abs_popop", "abs_y11", "qy_psppo", "qy_popop", "qy_y11", "refl_tio2", "eff_mppc")
 # storage types of the integer fields (the float fields keep the dtype of the run)
 _INT_TYPES = dict(lbin=np.int32, nem=np.uint16, nst=np.uint16, nrefl=np.uint16, nsipm=np.uint16, ntio2=np.uint16,
-                  kind=np.uint8)
+                  kind=np.uint8, stale=np.uint8)
 _FLOATS = ("t", "rise", "E", "lsc", "lco", "dly")
 
 
@@ -81,9 +86,9 @@ def model_params(model):
 class PathRecord:
     """Path records of one transport run (host arrays). ``arrays``: per photon ``REC_PHOTON`` [n] (lbin: index into
     ``bins``; t: arrival time; nem: fiber emissions; nst: stages; rise: scintillation rise draw; nrefl, nsipm:
-    reflector and SiPM-face reflections), per stage ``REC_STAGE`` [n, stages] (E: energy; lsc, lco: path length in
-    the scintillator and the fiber core; dly: the emission delay that started the stage, for stage 0 the
-    scintillation decay draw; ntio2: TiO2 reflections; kind: the conversion that ended it, transport.K_*).
+    reflector and SiPM-face reflections; stale: the path used the inherited lobe flag), per stage ``REC_STAGE``
+    [n, stages] (E: energy; lsc, lco: path length in the scintillator and the fiber core; dly: the emission delay
+    that started the stage, for stage 0 the scintillation decay draw; ntio2: TiO2 reflections; kind: the conversion that ended it, transport.K_*).
     ``gen``: photons generated per bin (the table's normalisation). ``complete``: every bin finished and no arrival
     dropped (``lost``: past the buffer; ``overflow``: more stages than the run kept)."""
     simtype: int
@@ -104,6 +109,11 @@ class PathRecord:
     @property
     def n(self):
         return int(len(self.arrays["t"]))
+
+    @property
+    def stale_fraction(self):
+        """Fraction of records whose path used the lobe flag inherited from the lane's previous photon."""
+        return float(np.mean(self.arrays["stale"] != 0)) if self.n else 0.0
 
     @property
     def nbytes(self):
@@ -130,6 +140,9 @@ class PathRecord:
             arr = {k: np.zeros((0,) if k in REC_PHOTON else (0, stages)) for k in keys}
         used = max(int(arr["nst"].max()) if len(arr["nst"]) else 1, 1)
         out = {}
+        for k, t in _INT_TYPES.items():
+            if len(arr[k]) and int(np.max(arr[k])) > np.iinfo(t).max:
+                raise ValueError(f"record field {k} exceeds its storage type {np.dtype(t).name}")
         for k in keys:
             a = arr[k][:, :used] if k in REC_STAGE else arr[k]
             out[k] = np.ascontiguousarray(a.astype(fdt if k in _FLOATS else _INT_TYPES[k]))
@@ -151,11 +164,11 @@ class PathRecord:
 
     @classmethod
     def load(cls, path):
-        z = np.load(path)
-        meta = json.loads(str(z["meta"]))
-        arrays = {k[2:]: z[k] for k in z.files if k.startswith("a_")}
-        tables = {k: (z[f"tab_{k}_0"], z[f"tab_{k}_1"]) for k in TABLES}
-        return cls(bins=z["bins"], gen=z["gen"], arrays=arrays, tables=tables, **meta)
+        with np.load(path) as z:
+            meta = json.loads(str(z["meta"]))
+            arrays = {k[2:]: z[k] for k in z.files if k.startswith("a_")}
+            tables = {k: (z[f"tab_{k}_0"], z[f"tab_{k}_1"]) for k in TABLES}
+            return cls(bins=z["bins"], gen=z["gen"], arrays=arrays, tables=tables, **meta)
 
     def device(self, dtype=None):
         """The record on the device (a pytree, to pass to jitted functions), in ``dtype`` (default: the run's)."""
@@ -205,7 +218,7 @@ class DeviceRecord:
         f = jnp.float64 if dtype == "float64" else jnp.float32
         A = rec.arrays
         a = {k: jnp.asarray(A[k], f) for k in _FLOATS}
-        for k in ("lbin", "nem", "nst", "nrefl", "nsipm", "ntio2", "kind"):
+        for k in ("lbin", "nem", "nst", "nrefl", "nsipm", "ntio2", "kind", "stale"):
             a[k] = jnp.asarray(A[k].astype(np.int32))
         S = A["E"].shape[1]
         a["valid"] = jnp.arange(S)[None, :] < a["nst"][:, None]
@@ -249,24 +262,28 @@ def log_density(drec, params, time=True):
     a, T = drec.a, drec.tab
     E, valid, kind = a["E"], a["valid"], a["kind"]
 
-    # bulk absorption: survival exp(-L / lambda) over each stage, density 1 / lambda where it ended the stage
-    lam_pp = th["abs_psppo_scale"] * g4_value(T["abs_psppo"], E)
-    lam_po = th["abs_popop_scale"] * g4_value(T["abs_popop"], E)
-    lam_y = (th["y11_scale"] / th0["y11_scale"]) * g4_value(T["y11_long"], E) + \
-        th["y11_short_scale"] * g4_value(T["y11_short"], E)
+    # bulk absorption: survival exp(-L / lambda) over each stage, density 1 / lambda where it ended the stage. The
+    # guards look at the generating tables: a term is degenerate only where theta0's value is 0 (whatever theta)
+    pp0, po0 = g4_value(T["abs_psppo"], E), g4_value(T["abs_popop"], E)
+    yl0, ys0 = g4_value(T["y11_long"], E), g4_value(T["y11_short"], E)
+    lam_pp = th["abs_psppo_scale"] * pp0
+    lam_po = th["abs_popop_scale"] * po0
+    lam_y = (th["y11_scale"] / th0["y11_scale"]) * yl0 + th["y11_short_scale"] * ys0
 
-    def absorber(L, lam, k):
-        ok = valid & (lam > 0)                             # lambda = 0: absorbed at once, whatever the scale
+    def absorber(L, lam, lam0, k):
+        ok = valid & (lam0 > 0)                            # lambda0 = 0: absorbed at once, whatever the scale
         ls = jnp.where(ok, lam, 1)
         return jnp.where(ok, -L / ls - jnp.where(kind == k, jnp.log(ls), 0), 0)
 
-    st = absorber(a["lsc"], lam_pp, K_PSPPO) + absorber(a["lsc"], lam_po, K_POPOP) + absorber(a["lco"], lam_y, K_Y11)
+    st = absorber(a["lsc"], lam_pp, pp0, K_PSPPO) + absorber(a["lsc"], lam_po, po0, K_POPOP) + \
+        absorber(a["lco"], lam_y, yl0 + ys0, K_Y11)
     # quantum yield of each re-emission
-    qy = jnp.where(kind == K_PSPPO, th["qy_psppo_scale"] * g4_value(T["qy_psppo"], E),
-                   jnp.where(kind == K_POPOP, th["qy_popop_scale"] * g4_value(T["qy_popop"], E),
-                             th["qy_y11_scale"] * g4_value(T["qy_y11"], E)))
-    okq = valid & (kind > 0) & (qy > 0)
-    st = st + jnp.where(okq, jnp.log(jnp.where(okq, qy, 1)), 0)
+    q0 = jnp.where(kind == K_PSPPO, g4_value(T["qy_psppo"], E),
+                   jnp.where(kind == K_POPOP, g4_value(T["qy_popop"], E), g4_value(T["qy_y11"], E)))
+    qs = jnp.where(kind == K_PSPPO, th["qy_psppo_scale"],
+                   jnp.where(kind == K_POPOP, th["qy_popop_scale"], th["qy_y11_scale"]))
+    okq = valid & (kind > 0) & (q0 > 0)
+    st = st + jnp.where(okq, jnp.log(jnp.where(okq, qs * q0, 1)), 0)
     # TiO2 reflections
     R = 1 - (th["tio2_scale"] / th0["tio2_scale"]) * (1 - g4_value(T["refl_tio2"], E))
     nt = a["ntio2"]
@@ -275,10 +292,14 @@ def log_density(drec, params, time=True):
     lp = jnp.sum(st, 1)
     # scoring: absorbed by the SiPM face and detected; reflections off SiPM faces and the reflector on the way
     lp = lp + jnp.log(th["eff_mppc_scale"] * g4_value(T["eff_mppc"], a["E_last"])) + jnp.log1p(-th["refl_mppc"])
+    def reflections(n, R):                                 # n log R, 0 for n = 0 even at R = 0
+        has = n > 0
+        return jnp.where(has, n * jnp.log(jnp.where(has, R, 1)), 0)
+
     if th0["refl_mppc"] > 0:
-        lp = lp + a["nsipm"] * jnp.log(th["refl_mppc"])
+        lp = lp + reflections(a["nsipm"], th["refl_mppc"])
     if drec.reflector == 1 and th0["refl_reflector"] > 0:
-        lp = lp + a["nrefl"] * jnp.log(th["refl_reflector"])
+        lp = lp + reflections(a["nrefl"], th["refl_reflector"])
     if time:
         lp = lp + _log_delays(drec, th)
     return lp
@@ -358,7 +379,7 @@ def delay_survival(rates, act, x, terms=512):
     (start in the first active slot, each slot hands on to the next active one at its rate): with Lambda >= every
     rate, P(> x) = sum_m Poisson(m; Lambda x) P(not absorbed after m jumps of the uniformized chain). Exact for equal
     rates; returns (survival, truncation): the Poisson mass beyond ``terms`` bounds the truncation error.
-    Photons without delays get survival 0 for x >= 0. Memory O(n K terms): split large records or edge sets."""
+    Photons without delays get survival 0 for x >= 0. Memory O(n K terms) (arrival_density works in blocks)."""
     f = rates.dtype
     n, M = rates.shape
     r = jnp.where(act, rates, 0)
@@ -377,30 +398,49 @@ def delay_survival(rates, act, x, terms=512):
 
     _, alive = jax.lax.scan(jump, alpha, None, length=terms)   # alive[m]: P(not absorbed after m jumps), [terms, n]
     xs = jnp.where(x > 0, x, 1)
-    mu = lam[:, None] * xs                                       # [n, K]
-    m = jnp.arange(terms, dtype=f)
+    # the Poisson weights in float64 whatever the dtype (their log terms reach ~1e3: float32 would lose ~1e-4)
+    mu = lam[:, None].astype(jnp.float64) * xs.astype(jnp.float64)   # [n, K]
+    m = jnp.arange(terms, dtype=jnp.float64)
     logp = m[None, None, :] * jnp.log(mu)[:, :, None] - mu[:, :, None] - jax.lax.lgamma(m + 1)[None, None, :]
     pois = jnp.exp(logp)                                          # [n, K, terms]
-    surv = jnp.einsum("nkm,mn->nk", pois, alive)
-    trunc = jax.scipy.special.gammainc(jnp.asarray(terms, f), mu)   # P(Poisson(mu) >= terms)
+    surv = jnp.einsum("nkm,mn->nk", pois, alive.astype(jnp.float64)).astype(f)
+    trunc = jax.scipy.special.gammainc(jnp.asarray(terms, jnp.float64), mu).astype(f)   # P(Poisson(mu) >= terms)
     at_or_below = jnp.where(x < 0, 1, jnp.any(act, 1)[:, None]).astype(f)   # P(sum > x) for x <= 0
     return jnp.where(x > 0, surv, at_or_below), jnp.where(x > 0, trunc, 0)
 
 
-def arrival_density(drec, params, edges, terms=512):
-    """Expected SiPM-0 arrivals per bin and time interval [edges[j], edges[j+1]) (ns) at ``params``, with the
+def arrival_density(drec, params, edges, terms=512, block=None):
+    """Expected SiPM-0 arrivals per bin and time interval (edges[j], edges[j+1]] (ns) at ``params``, with the
     emission delays integrated analytically (count weights only; module docstring). Returns (density [bins,
     len(edges) - 1], truncation: the largest Poisson tail mass beyond ``terms``, a bound on the error per photon).
-    With edges = arange(NT + 1) - 0.5 it estimates the table's hta."""
+    With edges = arange(NT + 1) - 0.5 it estimates the table's hta. The records are processed in blocks of ``block``
+    (default: about 2**24 Poisson terms per block), each rematerialised in the reverse pass, so memory stays
+    O(block x edges x terms) for values and gradients."""
     th = _theta(drec, params)
     a = drec.a
     w = weights(drec, params, time=False)
     rates, act = _delay_chain(drec, th)
     e = jnp.asarray(edges, drec.f)
-    x = e[None, :] - a["transit"][:, None]
-    surv, trunc = delay_survival(rates, act, x, terms)
-    cdf = jnp.where(x >= 0, 1 - surv, 0)
-    prob = cdf[:, 1:] - cdf[:, :-1]
+    n, K = a["transit"].shape[0], e.shape[0]
+    if block is None:
+        block = max(1, (1 << 24) // max(1, K * terms))
+    block = int(min(block, max(n, 1)))
+    nblk = -(-n // block)
+    pad = nblk * block - n
+
+    def padded(v, fill):
+        return jnp.concatenate([v, jnp.full((pad,) + v.shape[1:], fill, v.dtype)]).reshape((nblk, block) + v.shape[1:])
+
+    @jax.checkpoint
+    def one(args):
+        tr, r, ac = args
+        x = e[None, :] - tr[:, None]
+        surv, trunc = delay_survival(r, ac, x, terms)
+        cdf = jnp.where(x >= 0, 1 - surv, 0)
+        return cdf[:, 1:] - cdf[:, :-1], jnp.max(trunc)
+
+    prob, trunc = jax.lax.map(one, (padded(a["transit"], 0), padded(rates, 1), padded(act, False)))
+    prob = prob.reshape(nblk * block, K - 1)[:n]
     dens = jax.ops.segment_sum(w[:, None] * prob, a["lbin"], drec.nbins)
     return dens, jnp.max(trunc)
 

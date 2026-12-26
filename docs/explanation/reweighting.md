@@ -11,8 +11,10 @@ SiPM 0. A photon's chain is split into stages, the photon between two emissions.
 energy, the path length in the scintillator and in the fiber core, the number of TiO2 reflections, the conversion that
 ended it (PS+PPO, POPOP, Y11, or scored) and the emission delay that started it (for the scintillation photon, the
 decay and rise draws). Per photon it keeps the arrival time, the bin, the reflector and SiPM-face reflections. With
-records off the kernel is traced without any of this, so the tables are unchanged (`tests/test_golden.py`); with records
-on, the tables are bit-identical to those of the same run without (`tests/test_reweight.py`).
+records off the kernel is traced without any of this, so the tables are unchanged (`tests/test_golden.py`). With records
+on the kernel is a different XLA program: its tables are a valid transport run that agrees with the records-off run
+within statistics, but not bit for bit (in float32 fusion changes roundings, and the transport is chaotic). Each record
+set rebuilds exactly the tables of the run that made it (`tests/test_reweight.py`).
 
 ## The weight
 
@@ -43,6 +45,10 @@ parameters but O(records x edges x terms) work and memory.
 ## Limits
 
 - Every probability must stay in [0, 1] at theta: nothing clips a quantum yield or efficiency scaled above 1.
+- With the transport's rough_reflection "stale" (the Geant4 behaviour), a photon's rough fiber/air reflections can use
+  the lobe flag left by the previous photon in its lane, whose fate depends on the parameters. The weights are exact
+  given that flag; `PathRecord.stale_fraction` gives the fraction of records whose path used it. With "lobe" or
+  "lambert" they are exact.
 - A decision with probability 0 at theta0 cannot be reweighted (a counter without a reflector cannot learn its
   reflectivity).
 - The effective sample size falls away from theta0. Regenerate at the fitted point when it drops below the fraction the

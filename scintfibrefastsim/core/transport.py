@@ -30,7 +30,10 @@ weight depends on, so that tables at other values of the weight and time-kernel 
 weighted sums over the recorded photons (reweight.py). Per stage (the photon between two emissions): its energy, the
 path lengths in the scintillator and the fiber core, the TiO2 reflections and the conversion that ended it (PS+PPO,
 POPOP, Y11); the emission delay that started it (for the scintillation photon, the decay and rise draws); per photon:
-the reflector and SiPM-face reflections. With records off the kernel is the one without them, operation for operation.
+the reflector and SiPM-face reflections, and ``stale``: a rough fiber/air reflection of the photon used the lobe flag it
+inherited from the photon before it in the lane (rough_reflection "stale"), so its weight is exact only given that flag.
+With records off the kernel is the one without them, operation for operation. With records on the kernel is another
+XLA program: its tables agree with the records-off run within statistics, not bit for bit (fusion may change roundings).
 """
 import math
 from dataclasses import dataclass
@@ -61,7 +64,7 @@ E_NONE, E_PSPPO, E_POPOP, E_Y11, E_TIO2, E_BLACK, E_DIEL, E_SI, E_REFL, E_LOST =
 # path records: the conversion that ended a stage (0: the photon was scored at the end of this stage)
 K_SCORED, K_PSPPO, K_POPOP, K_Y11 = range(4)
 # per-record fields: per photon, and per stage ([records, record_stages])
-REC_PHOTON = ("lbin", "t", "nem", "nst", "rise", "nrefl", "nsipm")
+REC_PHOTON = ("lbin", "t", "nem", "nst", "rise", "nrefl", "nsipm", "stale")
 REC_STAGE = ("E", "lsc", "lco", "dly", "ntio2", "kind")
 
 TWO_PI = 2.0 * math.pi
@@ -890,7 +893,8 @@ class Kernel:
                   surf=surf.astype(jnp.int32), nem=nem, lobe=lobe, nstep=s["nstep"] + 1)
         if self.rec:
             ns.update(self.record_step(s, alive & (reg == SCINT), alive & (reg == CORE), tstep, is_t & ~t_abs,
-                                       refl_m & is_rf, refl_m & is_si, wls_emit, wi, Enew, -(tau * jnp.log(Uw[:, 6]))))
+                                       refl_m & is_rf, refl_m & is_si, wls_emit, wi, Enew, -(tau * jnp.log(Uw[:, 6])),
+                                       is_t, rough & alive))
         # chain length (steps of the photon and its re-emissions) of every chain ending here, and of the SiPM-0
         # arrivals: what a lower step budget would drop
         ended = alive & (reg_new == DEAD)
@@ -904,10 +908,12 @@ class Kernel:
         return ns, aux, record
 
     # --------------------------------------------------------------------------------------- path records
-    def record_step(self, s, in_sc, in_co, tstep, tio2_refl, rf_refl, si_refl, emit, wi, Enew, dly):
+    def record_step(self, s, in_sc, in_co, tstep, tio2_refl, rf_refl, si_refl, emit, wi, Enew, dly, hit_tio2,
+                    rough):
         """Path-record fields after one step: the step's path length goes to the current stage (scintillator or fiber
         core), a TiO2 reflection is counted on it, and a WLS emission ends it (its conversion) and opens the next
-        (energy and emission delay). A chain with more than record_stages stages is marked (r_ovf)."""
+        (energy and emission delay). A chain with more than record_stages stages is marked (r_ovf). A rough
+        fiber/air interface met before the photon's own first TiO2 hit uses the inherited lobe flag (r_stale)."""
         S = self.cfg.record_stages
         si = s["r_n"]
         cols = jnp.arange(S, dtype=jnp.int32)[None, :]
@@ -922,7 +928,12 @@ class Kernel:
         E = jnp.where(put, Enew[:, None].astype(self.f), s["r_E"])
         dl = jnp.where(put, dly[:, None].astype(self.f), s["r_dly"])
         ovf = s["r_ovf"] | (emit & (nxt >= S))
-        return dict(r_n=jnp.where(emit, jnp.minimum(nxt, S - 1), si).astype(jnp.int32), r_E=E, r_lsc=lsc, r_lco=lco,
+        if self.cfg.rough_reflection == "stale":
+            stale = s["r_stale"] | (rough & ~s["r_own"])
+        else:
+            stale = s["r_stale"]
+        own = s["r_own"] | hit_tio2
+        return dict(r_stale=stale, r_own=own, r_n=jnp.where(emit, jnp.minimum(nxt, S - 1), si).astype(jnp.int32), r_E=E, r_lsc=lsc, r_lco=lco,
                     r_dly=dl, r_ntio2=nt, r_kind=kind, r_ovf=ovf,
                     r_nrefl=s["r_nrefl"] + rf_refl.astype(jnp.int32), r_nsipm=s["r_nsipm"] + si_refl.astype(jnp.int32))
 
@@ -938,7 +949,7 @@ class Kernel:
             pos = ax["nrec"] + jnp.cumsum(ok) - 1
             idx = jnp.where(ok & (pos < cap), pos, cap)
             vals = dict(lbin=s["lbin"], t=s2["t"], nem=s2["nem"], nst=s2["r_n"] + 1, rise=s2["r_rise"],
-                        nrefl=s2["r_nrefl"], nsipm=s2["r_nsipm"],
+                        nrefl=s2["r_nrefl"], nsipm=s2["r_nsipm"], stale=s2["r_stale"],
                         **{k: s2["r_" + k] for k in REC_STAGE})
             buf = {k: a["rec"][k].at[idx].set(v.astype(a["rec"][k].dtype), mode="drop") for k, v in vals.items()}
             return dict(a, rec=buf), dict(ax, nrec=ax["nrec"] + jnp.sum(ok))
@@ -993,7 +1004,8 @@ class Kernel:
                 ns["r_rise"] = jnp.where(take_ok, new["rb"].astype(f), s["r_rise"])
                 for kk in ("r_nrefl", "r_nsipm"):
                     ns[kk] = jnp.where(take_ok, 0, s[kk]).astype(jnp.int32)
-                ns["r_ovf"] = jnp.where(take_ok, False, s["r_ovf"])
+                for kk in ("r_ovf", "r_stale", "r_own"):
+                    ns[kk] = jnp.where(take_ok, False, s[kk])
             aux = dict(aux, q=jnp.minimum(aux["q"] + jnp.sum(need), qend), badsrc=aux["badsrc"] + jnp.sum(take & bad))
             return ns, aux, acc
 
@@ -1048,6 +1060,7 @@ class Kernel:
             if self.rec:
                 S, cap = cfg.record_stages, cfg.record_capacity
                 s.update(r_n=jnp.zeros(lanes, jnp.int32), r_rise=jnp.zeros(lanes, f), r_ovf=jnp.zeros(lanes, bool),
+                         r_stale=jnp.zeros(lanes, bool), r_own=jnp.zeros(lanes, bool),
                          r_nrefl=jnp.zeros(lanes, jnp.int32), r_nsipm=jnp.zeros(lanes, jnp.int32),
                          **{"r_" + k: jnp.zeros((lanes, S), f) for k in ("E", "lsc", "lco", "dly")},
                          **{"r_" + k: jnp.zeros((lanes, S), jnp.int32) for k in ("ntio2", "kind")})
@@ -1055,6 +1068,7 @@ class Kernel:
                 acc["rec"] = dict(lbin=jnp.zeros(cap, jnp.int32), t=jnp.zeros(cap, f), nem=jnp.zeros(cap, jnp.int32),
                                   nst=jnp.zeros(cap, jnp.int32), rise=jnp.zeros(cap, f),
                                   nrefl=jnp.zeros(cap, jnp.int32), nsipm=jnp.zeros(cap, jnp.int32),
+                                  stale=jnp.zeros(cap, jnp.int32),
                                   **{k: jnp.zeros((cap, S), f) for k in ("E", "lsc", "lco", "dly")},
                                   **{k: jnp.zeros((cap, S), jnp.int32) for k in ("ntio2", "kind")})
             return s, aux, acc

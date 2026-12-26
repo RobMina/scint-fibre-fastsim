@@ -88,7 +88,9 @@ def generate(counter, binning, simtype, bins, nphot, dtype="float64", seed=1, la
     wall = time.time() - t0
     rec_extra = {}
     if record:
-        rec_extra = dict(rec_lost=int(lost), record_capacity=int(record), record_stages=int(record_stages))
+        rec_extra = dict(rec_lost=int(lost), rec_kept=int(sum(len(c["t"]) for c in chunks)),
+                         record_capacity=int(record), record_stages=int(record_stages))
+        aux = {k: v for k, v in aux.items() if k != "nrec"}           # reset after every drain: rec_kept says it
     try:
         from importlib.metadata import version as _pkg_ver
         _pkg_version = _pkg_ver("scint-fibre-fastsim")
