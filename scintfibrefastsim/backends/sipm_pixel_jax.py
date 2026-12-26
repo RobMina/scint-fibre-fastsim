@@ -10,7 +10,8 @@ A pixel's response depends only on the earlier hits on the same pixel (recovery)
    last-discharge time as the carry; same-time hits on one pixel are handled one after the other, as an event queue
    does;
 3. the active set is solved by a fixed point: active(candidate) = active(parent) and fired(parent); fired depends on
-   the active hits before it on its pixel; iterated until stable (at most generations + 1 rounds).
+   the active hits before it on its pixel; iterated until stable (at most generations + 1 rounds; it stops at the
+   first round that leaves the active set unchanged and reuses that round's scan, the same values bit for bit).
 
 Every hit carries its own pre-drawn uniform, so the fixed point is deterministic. Thermal noise is opt-in; trap
 afterpulses are not in the twin (``simulate`` refuses them).
@@ -62,13 +63,20 @@ def _gather(arr_sorted, fill, di):
     return jnp.concatenate([arr_sorted, jnp.array([fill], arr_sorted.dtype)])[di]
 
 
-@partial(jax.jit, static_argnames=("L", "SL", "LL", "rounds", "npix", "dtype"))
-def _solve(key_sort, t, u, parent, valid, dead, vov, tau, p1, p2, L, SL, LL, rounds, npix, dtype=F64):
+@partial(jax.jit, static_argnames=("L", "SL", "LL", "rounds", "npix", "dtype", "stop_when_stable"))
+def _solve(key_sort, t, u, parent, valid, dead, vov, tau, p1, p2, L, SL, LL, rounds, npix, dtype=F64,
+           stop_when_stable=True):
     """Sort hits into pixel streams, then the fixed point over the active set.
 
     Streams of at most L hits go to a short table [N, L]; longer streams (rare) go to a long table [SL, LL], so a few
     long streams do not inflate every row. Returns fired, v (per hit, input order), the long-stream count and the
-    longest stream; the long table overflowed if count > SL or longest > LL (caller retries with exact buckets)."""
+    longest stream; the long table overflowed if count > SL or longest > LL (caller retries with exact buckets).
+
+    The fixed point applies active <- valid & active(parent) & fired(parent) at most ``rounds`` times and then scans the
+    streams once more for the final active set. With ``stop_when_stable`` (default) it stops as soon as an update leaves
+    the active set unchanged and keeps that round's scan, which was taken on the final set: the same values bit for
+    bit (every later round and the final scan would repeat it), one or more stream scans fewer. False runs every
+    round (the reference for the tests)."""
     t, u, vov, tau, p1, p2 = (as_float(a, dtype) for a in (t, u, vov, tau, p1, p2))
     np2 = npix * npix
     N = t.shape[0]
@@ -111,17 +119,33 @@ def _solve(key_sort, t, u, parent, valid, dead, vov, tau, p1, p2, L, SL, LL, rou
             v_sorted = v_sorted.at[idx].set(v.ravel())
         return fired_sorted[:N], v_sorted[:N]
 
-    def body(_, state):
-        active, fired = state
-        f_s, _ = scan_streams(active[o])
+    def update(active):
+        f_s, v_s = scan_streams(active[o])
         fired = f_s[inv]
         par_ok = jnp.where(parent >= 0, active[jnp.maximum(parent, 0)] & fired[jnp.maximum(parent, 0)], True)
-        return valid & par_ok, fired
+        return valid & par_ok, fired, v_s[inv]
 
     active0 = valid & (parent < 0)
-    active, fired = lax.fori_loop(0, rounds, body, (active0, jnp.zeros(N, bool)))
-    f_s, v_s = scan_streams(active[o])
-    return f_s[inv] & active, v_s[inv], n_long, max_long, max_len
+    if not stop_when_stable:
+        active = lax.fori_loop(0, rounds, lambda _, a: update(a)[0], active0)
+        f_s, v_s = scan_streams(active[o])
+        return f_s[inv] & active, v_s[inv], n_long, max_long, max_len
+
+    def body(state):                                 # fired, v: the scan of the set before this update
+        i, active, _, _, _ = state
+        new_active, fired, v = update(active)
+        return i + 1, new_active, jnp.any(new_active != active), fired, v
+
+    zero_f, zero_v = jnp.zeros(N, bool), jnp.zeros(N, dtype)
+    _, active, changed, fired, v = lax.while_loop(lambda s: (s[0] < rounds) & s[2], body,
+                                                  (0, active0, jnp.array(True), zero_f, zero_v))
+
+    def rescan(_):                                   # still changing after `rounds` updates: scan the final set
+        f_s, v_s = scan_streams(active[o])
+        return f_s[inv], v_s[inv]
+
+    fired, v = lax.cond(changed, rescan, lambda _: (fired, v), None)
+    return fired & active, v, n_long, max_long, max_len
 
 
 CT_SAFETY = 1.25  # candidate buffer per generation = CT_SAFETY x expected + 8 sigma + 256 (no power-of-two rounding);
