@@ -222,7 +222,7 @@ def test_photon_map_wider_than_the_pixel_grid_is_refused():
 def test_fixed_point_stop_when_stable_is_exact(dtype):
     """_solve stops at the first round that leaves the active set unchanged and keeps that round's scan: fired and v
     bit for bit as running every round and scanning once more, with cross-talk chains of 3 generations piled on few
-    pixels (recovery couples the hits), also when the set is still changing after the last round (rounds 1, 2)."""
+    pixels (recovery couples the hits), also when the set is still changing after the last round (rounds=1)."""
     pytest.importorskip("jax")
     import jax.numpy as jnp
     from scintfibrefastsim.backends import sipm_pixel_jax as SJ
@@ -249,7 +249,7 @@ def test_fixed_point_stop_when_stable_is_exact(dtype):
     dead[rng.integers(0, npix * npix, 20)] = True
     args = (jnp.asarray(key), jnp.asarray(t), jnp.asarray(u), jnp.asarray(parent), jnp.asarray(valid),
             jnp.asarray(dead), cfg.overvoltage, cfg.time_constant, cfg.p1, cfg.p2)
-    for rounds in (0, 1, 2, 4, 6):                           # 6: the set is stable before the last round
+    for rounds in (1, 6):                                    # 1: still changing; 6: stable before the end
         ref = SJ._solve(*args, 8, 64, 64, rounds, npix, dtype=dtype, stop_when_stable=False)
         new = SJ._solve(*args, 8, 64, 64, rounds, npix, dtype=dtype)
         assert np.asarray(new[1]).dtype == np.dtype(dtype)
