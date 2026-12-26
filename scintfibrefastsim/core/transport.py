@@ -24,6 +24,16 @@ surface without a property table does not reset. The fiber-end/air surfaces have
 the values of the last unified surface with a table that was hit: lobe after the TiO2 coating (probability 1), and
 Lambertian after the fiber guide bar (all zero). Each lane carries this flag from photon to photon, like the process
 object carries it from track to track.
+
+Path records (opt-in, ``Config.record_capacity`` > 0): every photon scored at SiPM 0 also leaves a record of what its
+weight depends on, so that tables at other values of the weight and time-kernel parameters of the optical model are
+weighted sums over the recorded photons (reweight.py). Per stage (the photon between two emissions): its energy, the
+path lengths in the scintillator and the fiber core, the TiO2 reflections and the conversion that ended it (PS+PPO,
+POPOP, Y11); the emission delay that started it (for the scintillation photon, the decay and rise draws); per photon:
+the reflector and SiPM-face reflections, and ``stale``: a rough fiber/air reflection of the photon used the lobe flag it
+inherited from the photon before it in the lane (rough_reflection "stale"), so its weight is exact only given that flag.
+With records off the kernel is the one without them, operation for operation. With records on the kernel is another
+XLA program: its tables agree with the records-off run within statistics, not bit for bit (fusion may change roundings).
 """
 import math
 from dataclasses import dataclass
@@ -51,6 +61,11 @@ REG_MAT = np.array([AIR, PS, AIR, FPE, PMMA, PS, AIR, EPX], np.int32)
 S_NONE, S_R1, S_R2, S_R3, S_HOLE, S_OUTER = 0, 1, 2, 3, 4, 7
 # events
 E_NONE, E_PSPPO, E_POPOP, E_Y11, E_TIO2, E_BLACK, E_DIEL, E_SI, E_REFL, E_LOST = range(10)
+# path records: the conversion that ended a stage (0: the photon was scored at the end of this stage)
+K_SCORED, K_PSPPO, K_POPOP, K_Y11 = range(4)
+# per-record fields: per photon, and per stage ([records, record_stages])
+REC_PHOTON = ("lbin", "t", "nem", "nst", "rise", "nrefl", "nsipm", "stale")
+REC_STAGE = ("E", "lsc", "lco", "dly", "ntio2", "kind")
 
 TWO_PI = 2.0 * math.pi
 NT, NE = 150, 10                 # LookupBin::maxTimeDelays, maxFiberEmissions
@@ -78,10 +93,14 @@ class Config:
     rough_reflection: str = "stale"  # fiber/air reflections: "stale" (Geant4: inherited), "lobe" or "lambert" (tests)
     model: str = M.DEFAULT_MODEL    # name of a registered optical model (optics.get)
     max_steps: int = 1 << STEP_BITS  # chains are stopped (and counted as capped) at this many steps; <= 2**STEP_BITS
+    record_capacity: int = 0        # > 0: path records of SiPM-0 arrivals, buffered up to this many per run() call
+    record_stages: int = 16         # stages a record holds; longer chains are counted (rec_ovf), not recorded
 
     def __post_init__(self):
         if not 2 < self.max_steps <= (1 << STEP_BITS):
             raise ValueError(f"max_steps must be in (2, 2**{STEP_BITS}]")
+        if self.record_capacity < 0 or self.record_stages < 1:
+            raise ValueError("record_capacity must be >= 0 and record_stages >= 1")
 
 
 class Tables:
@@ -293,6 +312,7 @@ class Kernel:
         self.faces = c.faces                       # polygon profiles: (nx, ny, h) per face; None: rounded rectangle
         self.single = c.n_fibers == 1              # one fiber at the origin
         self.xf = c.fiber_x                        # fiber (and hole) axis at x = fiber_x (0: the stock x = 0)
+        self.rec = cfg.record_capacity > 0         # path records (Python flag: off traces the kernel without them)
 
     def fx(self, x):
         """x relative to the fiber axis (the identity for fiber_x = 0, so those counters trace as before)."""
@@ -556,6 +576,8 @@ class Kernel:
                 md = self.model
                 tr = 1.0 / (1.0 / md.scint_decay + 1.0 / md.scint_rise)   # decay x (1 - rise): sum of two exponentials
                 t = -md.scint_decay * jnp.log(U[:, 7]) - tr * jnp.log(U[:, 8])
+                if self.rec:                                                # the two draws, for the path record
+                    ra, rb = -md.scint_decay * jnp.log(U[:, 7]), -(tr * jnp.log(U[:, 8]))
             else:
                 bi = 1.0 / hi["beta"] + U[:, 6] * (1.0 / lo["beta"] - 1.0 / hi["beta"])
                 E, _, bad = self.cerenkov_energy(bi, base, key_src)
@@ -588,7 +610,12 @@ class Kernel:
                 p = p.at[:, 0].add(self.xf)
             fib = jnp.full(lb.shape, 0 if self.single else 1, jnp.int32)   # single fiber: scored on itself
             inside = jnp.ones(lb.shape, bool)
-        return dict(p=p, d=mom, e=pol, E=E, t=t, reg=reg, fib=fib), inside, bad
+        out = dict(p=p, d=mom, e=pol, E=E, t=t, reg=reg, fib=fib)
+        if self.rec:
+            if st != 0:
+                ra = rb = jnp.zeros_like(t)
+            out.update(ra=ra.astype(f), rb=rb.astype(f))
+        return out, inside, bad
 
     def inside_scint(self, x, y, z):
         hx, hy, rc = self.hx, self.hy, self.rc
@@ -864,6 +891,10 @@ class Kernel:
         reg_new = jnp.where(long_, DEAD, reg_new)
         ns = dict(s, p=p, d=d, e=pol, E=E2, t=t, reg=reg_new.astype(jnp.int32), fib=fib.astype(jnp.int32),
                   surf=surf.astype(jnp.int32), nem=nem, lobe=lobe, nstep=s["nstep"] + 1)
+        if self.rec:
+            ns.update(self.record_step(s, alive & (reg == SCINT), alive & (reg == CORE), tstep, is_t & ~t_abs,
+                                       refl_m & is_rf, refl_m & is_si, wls_emit, wi, Enew, -(tau * jnp.log(Uw[:, 6])),
+                                       is_t, rough & alive))
         # chain length (steps of the photon and its re-emissions) of every chain ending here, and of the SiPM-0
         # arrivals: what a lower step budget would drop
         ended = alive & (reg_new == DEAD)
@@ -875,6 +906,55 @@ class Kernel:
                    len_end=aux["len_end"].at[lk].add(ended.astype(jnp.int64)),
                    len_arr=aux["len_arr"].at[lk].add(record.astype(jnp.int64)))
         return ns, aux, record
+
+    # --------------------------------------------------------------------------------------- path records
+    def record_step(self, s, in_sc, in_co, tstep, tio2_refl, rf_refl, si_refl, emit, wi, Enew, dly, hit_tio2,
+                    rough):
+        """Path-record fields after one step: the step's path length goes to the current stage (scintillator or fiber
+        core), a TiO2 reflection is counted on it, and a WLS emission ends it (its conversion) and opens the next
+        (energy and emission delay). A chain with more than record_stages stages is marked (r_ovf). A rough
+        fiber/air interface met before the photon's own first TiO2 hit uses the inherited lobe flag (r_stale)."""
+        S = self.cfg.record_stages
+        si = s["r_n"]
+        cols = jnp.arange(S, dtype=jnp.int32)[None, :]
+        oh = cols == si[:, None]
+        zero = jnp.zeros_like(tstep)
+        lsc = s["r_lsc"] + jnp.where(oh, jnp.where(in_sc, tstep, zero)[:, None], 0)
+        lco = s["r_lco"] + jnp.where(oh, jnp.where(in_co, tstep, zero)[:, None], 0)
+        nt = s["r_ntio2"] + (oh & tio2_refl[:, None]).astype(jnp.int32)
+        kind = jnp.where(oh & emit[:, None], (wi + 1).astype(jnp.int32)[:, None], s["r_kind"])
+        nxt = si + 1
+        put = (cols == nxt[:, None]) & emit[:, None]                      # no column when nxt == S: overflow
+        E = jnp.where(put, Enew[:, None].astype(self.f), s["r_E"])
+        dl = jnp.where(put, dly[:, None].astype(self.f), s["r_dly"])
+        ovf = s["r_ovf"] | (emit & (nxt >= S))
+        if self.cfg.rough_reflection == "stale":
+            stale = s["r_stale"] | (rough & ~s["r_own"])
+        else:
+            stale = s["r_stale"]
+        own = s["r_own"] | hit_tio2
+        return dict(r_stale=stale, r_own=own, r_n=jnp.where(emit, jnp.minimum(nxt, S - 1), si).astype(jnp.int32), r_E=E, r_lsc=lsc, r_lco=lco,
+                    r_dly=dl, r_ntio2=nt, r_kind=kind, r_ovf=ovf,
+                    r_nrefl=s["r_nrefl"] + rf_refl.astype(jnp.int32), r_nsipm=s["r_nsipm"] + si_refl.astype(jnp.int32))
+
+    def record_write(self, s, s2, rec, acc, aux):
+        """Append the path records of this step's SiPM-0 arrivals to the buffer (aux nrec counts every arrival
+        offered; those past record_capacity are dropped and counted by the host driver)."""
+        cap = self.cfg.record_capacity
+        ok = rec & ~s2["r_ovf"]
+        aux = dict(aux, rec_ovf=aux["rec_ovf"] + jnp.sum(rec & s2["r_ovf"]))
+
+        def put(c):
+            a, ax = c
+            pos = ax["nrec"] + jnp.cumsum(ok) - 1
+            idx = jnp.where(ok & (pos < cap), pos, cap)
+            vals = dict(lbin=s["lbin"], t=s2["t"], nem=s2["nem"], nst=s2["r_n"] + 1, rise=s2["r_rise"],
+                        nrefl=s2["r_nrefl"], nsipm=s2["r_nsipm"], stale=s2["r_stale"],
+                        **{k: s2["r_" + k] for k in REC_STAGE})
+            buf = {k: a["rec"][k].at[idx].set(v.astype(a["rec"][k].dtype), mode="drop") for k, v in vals.items()}
+            return dict(a, rec=buf), dict(ax, nrec=ax["nrec"] + jnp.sum(ok))
+
+        return lax.cond(jnp.any(ok), put, lambda c: c, (acc, aux))
 
     # --------------------------------------------------------------------------------------- loop
     def build(self, bins, nphot):
@@ -913,6 +993,19 @@ class Kernel:
             ns["nstep"] = jnp.where(take_ok, 0, s["nstep"])
             ns["pid"] = jnp.where(take_ok, pid, s["pid"])
             ns["lbin"] = jnp.where(take_ok, lb, s["lbin"])
+            if self.rec:
+                first = (jnp.arange(cfg.record_stages) == 0)[None, :]
+                tk = take_ok[:, None]
+                ns["r_n"] = jnp.where(take_ok, 0, s["r_n"]).astype(jnp.int32)
+                ns["r_E"] = jnp.where(tk, jnp.where(first, new["E"].astype(f)[:, None], 0), s["r_E"])
+                ns["r_dly"] = jnp.where(tk, jnp.where(first, new["ra"].astype(f)[:, None], 0), s["r_dly"])
+                for kk in ("r_lsc", "r_lco", "r_ntio2", "r_kind"):
+                    ns[kk] = jnp.where(tk, jnp.zeros_like(s[kk]), s[kk])
+                ns["r_rise"] = jnp.where(take_ok, new["rb"].astype(f), s["r_rise"])
+                for kk in ("r_nrefl", "r_nsipm"):
+                    ns[kk] = jnp.where(take_ok, 0, s[kk]).astype(jnp.int32)
+                for kk in ("r_ovf", "r_stale", "r_own"):
+                    ns[kk] = jnp.where(take_ok, False, s[kk])
             aux = dict(aux, q=jnp.minimum(aux["q"] + jnp.sum(need), qend), badsrc=aux["badsrc"] + jnp.sum(take & bad))
             return ns, aux, acc
 
@@ -938,6 +1031,8 @@ class Kernel:
                             he=a["he"].at[lb, ec].add(ok.astype(jnp.int32)))
 
             acc = lax.cond(jnp.any(rec), hist, lambda a: a, acc)
+            if self.rec:
+                acc, aux = self.record_write(s, s2, rec, acc, aux)
             return it + 1, s2, aux, acc
 
         @jax.jit
@@ -962,6 +1057,20 @@ class Kernel:
             acc = dict(gen=jnp.zeros(nbins, jnp.int32), nall=jnp.zeros(nbins, jnp.int32),
                        ht=jnp.zeros((nbins, NT), jnp.int32), he=jnp.zeros((nbins, NE), jnp.int32),
                        hta=jnp.zeros((nbins, NT), jnp.int32), hea=jnp.zeros((nbins, NE), jnp.int32))
+            if self.rec:
+                S, cap = cfg.record_stages, cfg.record_capacity
+                s.update(r_n=jnp.zeros(lanes, jnp.int32), r_rise=jnp.zeros(lanes, f), r_ovf=jnp.zeros(lanes, bool),
+                         r_stale=jnp.zeros(lanes, bool), r_own=jnp.zeros(lanes, bool),
+                         r_nrefl=jnp.zeros(lanes, jnp.int32), r_nsipm=jnp.zeros(lanes, jnp.int32),
+                         **{"r_" + k: jnp.zeros((lanes, S), f) for k in ("E", "lsc", "lco", "dly")},
+                         **{"r_" + k: jnp.zeros((lanes, S), jnp.int32) for k in ("ntio2", "kind")})
+                aux.update(nrec=jnp.int64(0), rec_ovf=jnp.int64(0))
+                acc["rec"] = dict(lbin=jnp.zeros(cap, jnp.int32), t=jnp.zeros(cap, f), nem=jnp.zeros(cap, jnp.int32),
+                                  nst=jnp.zeros(cap, jnp.int32), rise=jnp.zeros(cap, f),
+                                  nrefl=jnp.zeros(cap, jnp.int32), nsipm=jnp.zeros(cap, jnp.int32),
+                                  stale=jnp.zeros(cap, jnp.int32),
+                                  **{k: jnp.zeros((cap, S), f) for k in ("E", "lsc", "lco", "dly")},
+                                  **{k: jnp.zeros((cap, S), jnp.int32) for k in ("ntio2", "kind")})
             return s, aux, acc
 
         def done(s, aux):

@@ -1,6 +1,7 @@
 """Experiment-neutral core of the strip/cell optical-photon table generator.
 
-Modules: counter, binning, optics, materials, transport, run, limits.
+Modules: counter, binning, optics, materials, transport, run, limits, reweight (exact reweighting of
+recorded photon paths to other optical-model parameters).
 
 Imports only the standard library, NumPy, JAX and modules of this package (tests enforce it).
 An experiment backend supplies photosensor response, counters/cells, bin edges and numbering,

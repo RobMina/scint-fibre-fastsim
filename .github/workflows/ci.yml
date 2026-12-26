@@ -1,8 +1,8 @@
 # Unit tests on every push to main and every pull request, on the JAX CPU backend.
 # GPU / ROCm / XPU runs are not part of CI; see docs/explanation/hardware.md.
-# Pull-request CI runs Python 3.13 with the pinned jax/numpy, the oldest Python (3.10), the citation check and the NOvA
-# cell validation, each within 15 minutes; the full matrix (Python 3.10-3.13 unpinned, the pinned leg on Python 3.12)
-# runs nightly (nightly.yml).
+# Pull-request CI runs Python 3.13 with the pinned jax/numpy, the oldest Python (3.10), the path-record
+# reweighting tests (their own job), the citation check and the NOvA cell validation, each within 15 minutes;
+# the full matrix (Python 3.10-3.13 unpinned, the pinned leg on Python 3.12) runs nightly (nightly.yml).
 name: ci
 on:
   push:
@@ -30,7 +30,7 @@ jobs:
       - name: Test
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python -m pytest -q --durations=25
+        run: python -m pytest -q --durations=25 --ignore=tests/test_reweight.py
 
   # Pinned to the jax/numpy versions mu2e-fastsim CI uses, so goldens do not drift.
   pytest-pinned:
@@ -50,7 +50,27 @@ jobs:
       - name: Test
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python -m pytest -q --durations=25
+        run: python -m pytest -q --durations=25 --ignore=tests/test_reweight.py
+
+  # Path records and their reweighting (core.reweight): several transport runs with records, in their own job so the
+  # jobs above keep their 15-minute budget. Nightly runs these with the rest.
+  pytest-reweight:
+    name: pytest reweight (Python 3.13, pinned jax/numpy)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Install pinned
+        run: |
+          python -m pip install -e '.[test]'
+          python -m pip install 'jax==0.11.2' 'numpy==2.5.4'   # the pins of pytest-pinned: move them together
+      - name: Test
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python -m pytest -q -rfE --tb=short --durations=15 tests/test_reweight.py
 
   citation:
     name: citation metadata (CITATION.cff, .zenodo.json)

@@ -37,7 +37,7 @@ def test_core_imports_nothing_experiment_specific(path: Path) -> None:
         # relative: ast.ImportFrom with module like "optics" when level==0 inside package
         # In core files, imports are `from . import optics` (module None) or `from .optics`
         root = name.split(".")[0]
-        if root in {"optics", "materials", "binning", "counter", "limits", "transport", "run"}:
+        if root in {"optics", "materials", "binning", "counter", "limits", "transport", "run", "reweight"}:
             continue
         assert root in allowed_top or root == "numpy" or root == "jax", (
             f"{path.name}: unexpected import {name!r}"
@@ -45,7 +45,7 @@ def test_core_imports_nothing_experiment_specific(path: Path) -> None:
 
 
 def test_core_modules_importable() -> None:
-    from scintfibrefastsim.core import binning, counter, limits, materials, optics, run, transport
+    from scintfibrefastsim.core import binning, counter, limits, materials, optics, reweight, run, transport
 
     assert counter.Counter
     assert binning.Binning
@@ -54,3 +54,4 @@ def test_core_modules_importable() -> None:
     assert limits.STEP_BITS == 19
     assert transport is not None
     assert run is not None
+    assert reweight.PARAMS
