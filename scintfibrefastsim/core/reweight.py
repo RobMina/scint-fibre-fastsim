@@ -88,7 +88,8 @@ class PathRecord:
     ``bins``; t: arrival time; nem: fiber emissions; nst: stages; rise: scintillation rise draw; nrefl, nsipm:
     reflector and SiPM-face reflections; stale: the path used the inherited lobe flag), per stage ``REC_STAGE``
     [n, stages] (E: energy; lsc, lco: path length in the scintillator and the fiber core; dly: the emission delay
-    that started the stage, for stage 0 the scintillation decay draw; ntio2: TiO2 reflections; kind: the conversion that ended it, transport.K_*).
+    that started the stage, for stage 0 the scintillation decay draw; ntio2: TiO2 reflections; kind: the conversion
+    that ended it, transport.K_*).
     ``gen``: photons generated per bin (the table's normalisation). ``complete``: every bin finished and no arrival
     dropped (``lost``: past the buffer; ``overflow``: more stages than the run kept)."""
     simtype: int
