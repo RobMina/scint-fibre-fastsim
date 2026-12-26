@@ -343,10 +343,12 @@ def test_drained_records_own_their_memory():
     """Each call's drained records are copies, not views of the full buffer (a view keeps the buffer alive)."""
     from scintfibrefastsim.core.run import drain
     buf = {"t": jnp.arange(1 << 12, dtype=jnp.float32), "E": jnp.ones((1 << 12, 4), jnp.float32)}
-    out = drain(buf, 5)
-    for k, v in out.items():
-        assert v.shape[0] == 5 and v.flags.owndata and v.base is None, k
-    np.testing.assert_array_equal(out["t"], np.arange(5))
+    for n in (1, 5, 8, 1000, 1 << 12):
+        out = drain(buf, n)
+        for k, v in out.items():
+            assert v.shape[0] == n and v.flags.owndata and v.base is None, (k, n)
+        np.testing.assert_array_equal(out["t"], np.arange(n))
+        assert out["E"].shape == (n, 4)
 
 
 def test_record_save_load_and_refusals(tmp_path):
