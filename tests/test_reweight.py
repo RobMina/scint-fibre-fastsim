@@ -1,0 +1,384 @@
+"""Path records in the transport and their exact reweighting (core.reweight, route R-W).
+
+CI-sized geometry: a narrow one-fiber strip (5 x 6 mm, 20 mm long), reflector at +z, eight scintillation bins. The
+transport runs once per dtype with records on, once with them off (float64) and once at a nearby parameter point
+(float64), cached for the module. These tests run in their own CI job (ci.yml: pytest-reweight).
+"""
+from __future__ import annotations
+
+import functools
+import math
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+pytest.importorskip("jax")
+
+import jax  # noqa: E402
+import jax.numpy as jnp  # noqa: E402
+
+from scintfibrefastsim.core import materials, optics  # noqa: E402
+from scintfibrefastsim.core import reweight as RW  # noqa: E402
+from scintfibrefastsim.core.binning import Binning  # noqa: E402
+from scintfibrefastsim.core.counter import Counter  # noqa: E402
+from scintfibrefastsim.core.optics import G4Vector  # noqa: E402
+from scintfibrefastsim.core.run import generate  # noqa: E402
+from scintfibrefastsim.core.transport import NE, NT  # noqa: E402
+
+NPHOT = 12000
+MIN_RECORDS = 600
+CAP = 1 << 14
+DTYPES = ["float64", "float32"]
+
+# the nearby point of the direct rerun (every parameter moved)
+NEAR = dict(abs_psppo_scale=0.85, abs_popop_scale=0.85, y11_scale=0.65, y11_short_scale=0.9, tio2_scale=0.85,
+            refl_reflector=0.7, refl_mppc=0.12, qy_psppo_scale=0.95, qy_popop_scale=0.9, qy_y11_scale=0.97,
+            eff_mppc_scale=0.85, scint_decay=1.6, scint_rise=0.8, tau_psppo=1.2, tau_popop=1.3, tau_y11=7.5)
+
+
+def ci_counter():
+    return Counter(length=20.0, thickness=5.0, width=6.0, fiber_separation=0.0, fiber_diameter=1.4,
+                   clad_fraction=0.03, hole_rx=1.0, hole_ry=1.0, coating=0.25, corner_radius=1.0, guide_bar=2.0,
+                   sipm_width=2.0, sipm_window=0.1, sipm_length=0.3, air_gap=0.001, reflector=1, n_fibers=1)
+
+
+def ci_binning(c):
+    return Binning({"x": np.linspace(0.0, c.hx, 3), "y": np.linspace(-c.hy, c.hy, 3),
+                    "z": np.linspace(-c.half_length, c.half_length, 3)}, {0: ("x", "y", "z")})
+
+
+@functools.lru_cache(maxsize=None)
+def _run(dtype, record, model=None, seed=1):
+    c = ci_counter()
+    b = ci_binning(c)
+    return generate(c, b, 0, np.arange(b.n_bins(0)), NPHOT, dtype=dtype, seed=seed, lanes=1024, chunk_iters=1000,
+                    model=model, record=record)
+
+
+def near_model():
+    """The optical model at NEAR, built the way a table at those values would be (not through reweight)."""
+    name = "rw-test-near"
+    if name in optics.MODELS:
+        return name
+    q = NEAR
+    m = materials.model(name, y11_scale=q["y11_scale"], tio2_scale=q["tio2_scale"], refl_reflector=q["refl_reflector"],
+                        refl_mppc=q["refl_mppc"], qy_psppo=tuple(q["qy_psppo_scale"] * v for v in materials._QY_PSPPO),
+                        qy_popop=(0.97 * q["qy_popop_scale"],) * 2, scint_decay=q["scint_decay"],
+                        scint_rise=q["scint_rise"], tau_psppo=q["tau_psppo"], tau_popop=q["tau_popop"],
+                        tau_y11=q["tau_y11"])
+
+    def scaled(v, s):
+        return G4Vector(v.e, v.v * s)
+
+    short = np.where(m.abs_y11.e < materials.Y11_LONG_EMAX, 1.0, q["y11_short_scale"])
+    m = replace(m, abs_psppo=scaled(m.abs_psppo, q["abs_psppo_scale"]),
+                abs_popop=scaled(m.abs_popop, q["abs_popop_scale"]), abs_y11=G4Vector(m.abs_y11.e, m.abs_y11.v * short),
+                qy_y11=scaled(m.qy_y11, q["qy_y11_scale"]), eff_mppc=scaled(m.eff_mppc, q["eff_mppc_scale"]))
+    optics.register(m)
+    return name
+
+
+def _record(dtype):
+    return _run(dtype, CAP)["path_record"]
+
+
+# ----------------------------------------------------------------------------------------------- transport side
+def test_records_leave_the_transport_unchanged():
+    """Records off is the old kernel, operation for operation (test_golden pins its output). Records on is another XLA
+    program: fusion may change roundings and the transport is chaotic, so its tables agree with records off within
+    statistics, not bit for bit (they differ by a few counts in either dtype). The sources are the same photons, so
+    the generated counts are identical."""
+    off, on = _run("float64", 0), _run("float64", CAP)
+    np.testing.assert_array_equal(on["gen"], off["gen"])
+    np.testing.assert_array_equal(on["complete"], off["complete"])
+    a, b = on["nall"].astype(float), off["nall"].astype(float)
+    chi2 = float(np.sum((a - b) ** 2 / np.maximum(a + b, 1)))
+    assert chi2 < 26.1, (chi2, a, b)                           # 8 bins, p = 0.001 (independent-run variance)
+    assert abs(a.sum() - b.sum()) < 4 * math.sqrt(a.sum() + b.sum())
+    ta, tb = on["hta"].sum(0), off["hta"].sum(0)
+    x = np.arange(NT)
+    ma, mb = (ta * x).sum() / ta.sum(), (tb * x).sum() / tb.sum()
+    sd = math.sqrt((tb * (x - mb) ** 2).sum() / tb.sum())
+    assert abs(ma - mb) < 4 * sd * math.sqrt(1 / ta.sum() + 1 / tb.sum())
+    assert "path_record" not in off and "rec_kept" not in off["stats"]
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_records_match_the_histograms(dtype, capsys):
+    """One record per SiPM-0 arrival: per bin, per time bin and per number of fiber emissions they rebuild the
+    transport's own histograms; the stage structure is a scintillation photon followed by WLS conversions."""
+    r = _run(dtype, CAP)
+    rec = r["path_record"]
+    A = rec.arrays
+    assert rec.complete and rec.lost == 0 and rec.overflow == 0
+    assert rec.n == int(r["nall"].sum()) >= MIN_RECORDS
+    assert r["stats"]["rec_kept"] == rec.n and "nrec" not in r["stats"]
+    assert 0.0 <= rec.stale_fraction < 1.0
+    nb = len(r["bins"])
+    np.testing.assert_array_equal(np.bincount(A["lbin"], minlength=nb), r["nall"])
+    tns = np.maximum(np.floor(A["t"] + A["t"].dtype.type(0.5)), 0).astype(np.int64)
+    hta = np.zeros((nb, NT), np.int64)
+    np.add.at(hta, (A["lbin"][tns < NT], tns[tns < NT]), 1)
+    np.testing.assert_array_equal(hta, r["hta"])
+    hea = np.zeros((nb, NE), np.int64)
+    ok = A["nem"] < NE
+    np.add.at(hea, (A["lbin"][ok], A["nem"][ok].astype(np.int64)), 1)
+    np.testing.assert_array_equal(hea, r["hea"])
+    S = A["E"].shape[1]
+    cols = np.arange(S)[None, :]
+    nst = A["nst"].astype(np.int64)
+    valid = cols < nst[:, None]
+    last = cols == nst[:, None] - 1
+    assert np.all(nst >= 1)
+    assert np.all(A["kind"][last] == 0) and np.all(np.isin(A["kind"][valid & ~last], (1, 2, 3)))
+    assert np.all(A["kind"][~valid] == 0) and np.all(A["E"][~valid] == 0)
+    assert np.mean(A["kind"][np.arange(rec.n), np.maximum(nst - 2, 0)] == 3) > 0.9   # mostly last emitted by Y11
+    assert np.all(A["E"][valid] > 0) and np.all(A["lsc"] >= 0) and np.all(A["lco"] >= 0)
+    assert np.all(A["dly"][valid] >= 0) and np.all(A["rise"] >= 0)
+    # the transport's nem (Y11 emissions since the last other emission) = the trailing Y11 conversions of the record
+    trail = np.zeros(rec.n, np.int64)
+    for i in range(rec.n):
+        j = nst[i] - 2
+        while j >= 0 and A["kind"][i, j] == 3:
+            trail[i] += 1
+            j -= 1
+    np.testing.assert_array_equal(trail, A["nem"])
+    assert A["nrefl"].sum() > 0 and A["nsipm"].sum() > 0 and A["ntio2"].sum() > 0
+    st = rec.bytes_per_photon()
+    with capsys.disabled():
+        print(f"\n[path-record storage {dtype}] {rec.n} records of {int(r['gen'].sum())} photons: "
+              f"dense {st['dense']:.1f} B, packed {st['packed']:.1f} B per record (per photon {st['per_photon']} B "
+              f"+ {st['mean_stages']:.2f} stages x {st['per_stage']} B; max stages {st['max_stages']}); "
+              f"kinds per stage 1/2/3: {[int(np.sum(A['kind'] == k)) for k in (1, 2, 3)]}; "
+              f"stale (inherited lobe flag) {rec.stale_fraction:.3f}")
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_generating_point_reproduces_the_table(dtype):
+    """At theta0 every weight is exactly 1 and the reweighted table is the transport's."""
+    r = _run(dtype, CAP)
+    d = r["path_record"].device()
+    th0 = RW.generating_params(d)
+    w = jax.jit(lambda d_: RW.weights(d_, th0))(d)
+    np.testing.assert_array_equal(np.asarray(w), 1.0)
+    e = jax.jit(lambda d_: RW.expected(d_, th0))(d)
+    for k in ("nall", "hta", "hea"):
+        np.testing.assert_array_equal(np.asarray(e[k]), r[k].astype(np.float64), err_msg=k)
+    assert float(e["ess"]) == pytest.approx(r["nall"].sum(), rel=1e-6)
+    np.testing.assert_allclose(np.asarray(e["pe"]), r["nall"] / r["gen"], rtol=1e-6)
+
+
+def _projection(d, seed=5):
+    rng = np.random.default_rng(seed)
+    a = jnp.asarray(rng.normal(size=d.nbins), d.f)
+    c = jnp.asarray(rng.normal(size=(d.nbins, NT)), d.f)
+    g = d.gen
+
+    def obj(th):
+        e = RW.expected(d, th)
+        return jnp.sum(a * e["pe"]) + jnp.sum(c * e["hta"] / g[:, None]) + jnp.sum(e["hea"][:, 1] / g)
+    return obj
+
+
+def _fd_check(fun, th, keys, dtype, eps, rtol):
+    """Central differences in each of ``keys`` against jax.grad of ``fun`` (a function of the dict ``th``)."""
+    ftype = np.float64 if dtype == "float64" else np.float32
+    f = jax.jit(fun)
+    g = jax.jit(jax.grad(fun))({k: jnp.asarray(v, ftype) for k, v in th.items()})
+    ad, fd = [], []
+    for k in keys:
+        h = eps * abs(th[k])
+        hp, hm = float(ftype(th[k] + h)), float(ftype(th[k] - h))
+        up, dn = dict(th, **{k: hp}), dict(th, **{k: hm})
+        fd.append((float(f(up)) - float(f(dn))) / (hp - hm))
+        ad.append(float(g[k]))
+    ad, fd = np.array(ad), np.array(fd)
+    scale = np.max(np.abs(ad))
+    assert scale > 0
+    np.testing.assert_allclose(ad, fd, rtol=rtol, atol=rtol * scale, err_msg=str(list(keys)))
+    return ad
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_gradients_match_finite_differences(dtype):
+    """Exact gradients of the reweighted table (counts, time bins, emissions) in every parameter, at a point away
+    from theta0, against central differences."""
+    d = _record(dtype).device()
+    th = dict(RW.generating_params(d))
+    th.update({k: 0.5 * (th[k] + v) for k, v in NEAR.items()})
+    eps, rtol = (1e-5, 1e-6) if dtype == "float64" else (3e-3, 3e-2)
+    ad = _fd_check(_projection(d), th, RW.PARAMS, dtype, eps, rtol)
+    assert np.all(ad != 0)                                     # every parameter acts on the table
+
+
+def test_reweighting_matches_a_direct_rerun():
+    """The table reweighted from theta0 to NEAR agrees, within statistics, with a transport run at NEAR (another
+    seed): per-bin expected counts, the mean arrival time (importance weights and the analytic delay kernel) and the
+    fiber-emission distribution; and NEAR moves the table by much more than the statistics."""
+    rec = _record("float64")
+    d = rec.device()
+    direct = _run("float64", 0, model=near_model(), seed=2)
+    near = dict(RW.generating_params(d), **NEAR)
+    e1 = jax.jit(lambda d_: RW.expected(d_, near))(d)
+    e0 = jax.jit(lambda d_: RW.expected(d_, RW.generating_params(d)))(d)
+    pe_d = direct["nall"] / direct["gen"]
+    var_d = direct["nall"] / direct["gen"] ** 2
+    pe_r, var_r = np.asarray(e1["pe"]), np.asarray(e1["pe_var"])
+    chi2 = float(np.sum((pe_r - pe_d) ** 2 / (var_r + var_d)))
+    assert chi2 < 26.1, (chi2, pe_r, pe_d)                     # 8 bins, p = 0.001
+    tot_r, tot_d = pe_r.sum(), pe_d.sum()
+    z = (tot_r - tot_d) / math.sqrt(var_r.sum() + var_d.sum())
+    assert abs(z) < 4, (z, tot_r, tot_d)
+    tot0, var0 = float(np.sum(e0["pe"])), float(np.sum(e0["pe_var"]))
+    assert abs(tot_r - tot0) > 5 * math.sqrt(var_r.sum() + var0), (tot_r, tot0)
+    assert float(e1["ess"]) > 0.3 * rec.n and float(e1["ess_time"]) > 0.2 * rec.n
+
+    # mean arrival time (1 ns bins of the table) and mean number of fiber emissions
+    def moments(h):
+        h = np.asarray(h).sum(0)
+        x = np.arange(len(h))
+        m = (h * x).sum() / h.sum()
+        return m, ((h * (x - m) ** 2).sum() / h.sum()) / h.sum()
+    m_d, v_d = moments(direct["hta"])
+    tns = np.asarray(d.a["tns"]).astype(float)
+    w = np.where(tns < NT, np.asarray(RW.weights(d, near, time=True)), 0)
+    m_r = np.sum(w * tns) / np.sum(w)
+    v_r = np.sum(w ** 2 * (tns - m_r) ** 2) / np.sum(w) ** 2
+    assert abs(m_r - m_d) < 4 * math.sqrt(v_r + v_d), (m_r, m_d)
+    m0 = np.mean(tns[tns < NT])
+    assert abs(m_r - m0) > 3 * math.sqrt(v_r), (m_r, m0)      # the time parameters move the mean
+    edges = np.arange(NT + 1) - 0.5
+    dens, trunc = jax.jit(lambda d_: RW.arrival_density(d_, near, edges))(d)
+    assert float(trunc) < 1e-9
+    m_k, _ = moments(dens)
+    assert abs(m_k - m_d) < 4 * math.sqrt(v_r + v_d), (m_k, m_d)
+    me_d, ve_d = moments(direct["hea"])
+    me_r, _ = moments(e1["hea"])
+    assert abs(me_r - me_d) < 4 * math.sqrt(2 * ve_d), (me_r, me_d)
+
+
+# ----------------------------------------------------------------------------------------------- delay kernel
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_delay_survival_closed_forms(dtype):
+    """Uniformization against closed forms: one exponential, two equal rates (Erlang), two different rates
+    (hypoexponential), three slots with a repeated rate (matrix exponential), a gap-free chain starting at slot 2,
+    and no delays (a step at 0)."""
+    f = jnp.float64 if dtype == "float64" else jnp.float32
+    x = np.linspace(0.05, 30.0, 25)
+    l1, l2, l3 = 0.7, 1.9, 0.25
+
+    # Erlang(2, l1) + Exp(l2): P(> x) = e^{-l1 x}(1 + l1 x) + l1^2 e^{-l2 x} (e^{c x}(c x - 1) + 1) / c^2, c = l2 - l1
+    c_ = l2 - l1
+    ref3 = np.exp(-l1 * x) * (1 + l1 * x) + l1 ** 2 * np.exp(-l2 * x) * (np.exp(c_ * x) * (c_ * x - 1) + 1) / c_ ** 2
+    cases = [
+        ([l1, 1, 1, 1], [1, 0, 0, 0], np.exp(-l1 * x)),
+        ([l1, l1, 1, 1], [1, 1, 0, 0], np.exp(-l1 * x) * (1 + l1 * x)),
+        ([l1, l2, 1, 1], [1, 1, 0, 0], (l2 * np.exp(-l1 * x) - l1 * np.exp(-l2 * x)) / (l2 - l1)),
+        ([l1, l2, l1, 1], [1, 1, 1, 0], ref3),
+        ([1, 1, l3, l2], [0, 0, 1, 1], (l2 * np.exp(-l3 * x) - l3 * np.exp(-l2 * x)) / (l2 - l3)),
+        ([1, 1, 1, 1], [0, 0, 0, 0], np.zeros_like(x)),
+    ]
+    rates = jnp.asarray(np.array([c[0] for c in cases]), f)
+    act = jnp.asarray(np.array([c[1] for c in cases], bool))
+    xx = jnp.asarray(np.broadcast_to(x, (len(cases), len(x))), f)
+    surv, trunc = RW.delay_survival(rates, act, xx)
+    assert float(jnp.max(trunc)) < 1e-12
+    tol = 1e-6 if dtype == "float64" else 2e-4
+    for i, c in enumerate(cases):
+        np.testing.assert_allclose(np.asarray(surv[i]), c[2], atol=tol, err_msg=str(i))
+    # at and below zero: survival 1 with delays, a step at 0 without
+    s0, _ = RW.delay_survival(rates, act, jnp.asarray(np.broadcast_to([-1.0, 0.0], (len(cases), 2)), f))
+    np.testing.assert_array_equal(np.asarray(s0[:, 0]), 1.0)
+    np.testing.assert_array_equal(np.asarray(s0[:, 1]), [1, 1, 1, 1, 1, 0])
+
+
+def _subset(rec, n):
+    return replace(rec, arrays={k: v[:n] for k, v in rec.arrays.items()})
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_arrival_density_gradients_and_normalisation(dtype):
+    """The analytic-kernel time density: exact gradients in the time and weight parameters against central
+    differences; at theta0 its total over all times is the number of records and its mean time agrees with theirs."""
+    full = _record(dtype)
+    rec = _subset(full, min(400, full.n))
+    d = rec.device()
+    edges = np.arange(0.0, 61.0, 4.0) - 0.5
+    rng = np.random.default_rng(9)
+    c = jnp.asarray(rng.normal(size=(d.nbins, len(edges) - 1)), d.f)
+
+    def obj(th):
+        dens, _ = RW.arrival_density(d, th, edges)
+        return jnp.sum(c * dens) / rec.n
+    th = dict(RW.generating_params(d))
+    th.update({k: 0.5 * (th[k] + v) for k, v in NEAR.items()})
+    keys = RW.TIME_PARAMS + ("tio2_scale", "eff_mppc_scale", "refl_mppc")
+    eps, rtol = (1e-5, 1e-6) if dtype == "float64" else (1e-2, 5e-2)
+    _fd_check(obj, th, keys, dtype, eps, rtol)
+    # at theta0: the total over all times is the number of records, and the mean time is the transit time plus the
+    # mean delays (decay + rise time constant of the scintillation, one decay time per WLS emission)
+    th0 = RW.generating_params(d)
+    tot, trunc = RW.arrival_density(d, th0, np.array([-0.5, 1e3]), terms=4096)
+    assert float(trunc) < 1e-9
+    assert float(jnp.sum(tot)) == pytest.approx(rec.n, rel=1e-4)
+    ns = min(200, rec.n)
+    sub = _subset(rec, ns).device()
+    grid = np.arange(0.0, 120.5, 0.5)
+    dens, trunc = RW.arrival_density(sub, th0, grid)
+    assert float(trunc) < 1e-9
+    h = np.asarray(dens).sum(0)
+    m_k = np.sum(h * 0.5 * (grid[1:] + grid[:-1])) / h.sum()
+    A = _subset(rec, ns).arrays
+    tau = {1: th0["tau_psppo"], 2: th0["tau_popop"], 3: th0["tau_y11"]}
+    tr = 1 / (1 / th0["scint_decay"] + 1 / th0["scint_rise"])
+    mean = np.asarray(sub.a["transit"], np.float64) + th0["scint_decay"] + tr
+    for i in range(ns):
+        mean[i] += sum(tau[int(k)] for k in A["kind"][i, :int(A["nst"][i]) - 1])
+    assert m_k == pytest.approx(mean.mean(), rel=2e-3)
+
+
+# ----------------------------------------------------------------------------------------------- record object
+def test_record_save_load_and_refusals(tmp_path):
+    rec = _record("float64")
+    p = tmp_path / "rec.npz"
+    rec.save(p)
+    back = RW.PathRecord.load(p)
+    for k, v in rec.arrays.items():
+        np.testing.assert_array_equal(back.arrays[k], v)
+        assert back.arrays[k].dtype == v.dtype
+    assert back.theta0 == rec.theta0 and back.simtype == rec.simtype and back.reflector == rec.reflector
+    th = dict(RW.generating_params(rec), **NEAR)
+    a = RW.expected(rec.device(), th)["nall"]
+    b = RW.expected(back.device(), th)["nall"]
+    np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+    with pytest.raises(ValueError, match="incomplete"):
+        replace(rec, lost=3, complete=False).device()
+    with pytest.raises(KeyError, match="unknown parameters"):
+        RW.weights(rec.device(), {"tio2": 0.8})
+    assert set(RW.generating_params(rec)) == set(RW.PARAMS)
+    assert rec.theta0["y11_scale"] == 0.85 and rec.theta0["tio2_scale"] == 0.75
+
+
+def test_zero_probabilities_give_zero_weights_not_nan():
+    """A reflectivity, quantum yield or absorption scale of 0 at theta is a legal question: photons whose path needs
+    the decision get weight 0, the others keep a finite weight, and nothing is NaN."""
+    rec = _record("float64")
+    d = rec.device()
+    A = rec.arrays
+    th0 = RW.generating_params(d)
+    w = np.asarray(RW.weights(d, dict(th0, refl_reflector=0.0)))
+    assert np.all(np.isfinite(w))
+    np.testing.assert_array_equal(w[A["nrefl"] > 0], 0.0)
+    np.testing.assert_allclose(w[A["nrefl"] == 0], 1.0, rtol=1e-12)
+    w = np.asarray(RW.weights(d, dict(th0, refl_mppc=0.0)))
+    assert np.all(np.isfinite(w))
+    np.testing.assert_array_equal(w[A["nsipm"] > 0], 0.0)
+    np.testing.assert_allclose(w[A["nsipm"] == 0], 1.0 / (1.0 - th0["refl_mppc"]), rtol=1e-12)
+    w = np.asarray(RW.weights(d, dict(th0, qy_psppo_scale=0.0)))
+    assert np.all(np.isfinite(w))
+    has = np.any(A["kind"] == 1, 1)
+    np.testing.assert_array_equal(w[has], 0.0)
+    np.testing.assert_allclose(w[~has], 1.0, rtol=1e-12)
+    g = jax.grad(lambda r: jnp.sum(RW.weights(d, dict(th0, refl_reflector=r))))(0.5)
+    assert np.isfinite(float(g))

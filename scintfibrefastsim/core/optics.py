@@ -132,6 +132,13 @@ class Model:
     refl_reflector: float
     fiber_end: str            # "contact": SiPM / reflector cylinders on the fiber end; "gap": 1 um air, epoxy window
     rough_fiber_air: bool     # fiber/air interfaces are unified ground (sigma 0.02) surfaces (current model)
+    # the scalar arguments a table was built from, as (name, value) pairs, for exact reweighting of recorded paths
+    # (reweight.py): y11_scale, tio2_scale, y11_long_emax. A model without them reweights those as relative factors.
+    knobs: tuple = ()
+
+    def knob(self, name, default):
+        """The value of the build argument ``name`` (``knobs``), or ``default``."""
+        return dict(self.knobs).get(name, default)
 
     @property
     def vg_ps(self):
