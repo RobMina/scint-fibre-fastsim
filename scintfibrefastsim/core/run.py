@@ -65,7 +65,7 @@ def generate(counter, binning, simtype, bins, nphot, dtype="float64", seed=1, la
             n = int(aux["nrec"])
             k = min(n, int(record))
             if k:
-                chunks.append({kk: np.asarray(v)[:k] for kk, v in acc["rec"].items()})
+                chunks.append(drain(acc["rec"], k))
             lost += n - k
             aux = dict(aux, nrec=jnp.zeros_like(aux["nrec"]))
         n_calls += 1
@@ -108,6 +108,12 @@ def generate(counter, binning, simtype, bins, nphot, dtype="float64", seed=1, la
             reflector=counter.reflector, dtype=dtype, stages=int(record_stages), lost=int(lost),
             overflow=int(aux["rec_ovf"]), complete=bool(np.all(out["complete"])))
     return out
+
+
+def drain(buf, k):
+    """The first ``k`` records of the device buffer ``buf`` as host arrays that own their memory. A plain slice of
+    ``np.asarray(v)`` is a view that keeps the whole buffer copy alive: one buffer per call held to the end of the run."""
+    return {kk: np.array(np.asarray(v)[:k]) for kk, v in buf.items()}
 
 
 def _result(bins, nphot, simtype, s, aux, acc, extra):

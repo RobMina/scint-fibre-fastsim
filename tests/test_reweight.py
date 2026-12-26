@@ -339,6 +339,16 @@ def test_arrival_density_gradients_and_normalisation(dtype):
 
 
 # ----------------------------------------------------------------------------------------------- record object
+def test_drained_records_own_their_memory():
+    """Each call's drained records are copies, not views of the full buffer (a view keeps the buffer alive)."""
+    from scintfibrefastsim.core.run import drain
+    buf = {"t": jnp.arange(1 << 12, dtype=jnp.float32), "E": jnp.ones((1 << 12, 4), jnp.float32)}
+    out = drain(buf, 5)
+    for k, v in out.items():
+        assert v.shape[0] == 5 and v.flags.owndata and v.base is None, k
+    np.testing.assert_array_equal(out["t"], np.arange(5))
+
+
 def test_record_save_load_and_refusals(tmp_path):
     rec = _record("float64")
     p = tmp_path / "rec.npz"
