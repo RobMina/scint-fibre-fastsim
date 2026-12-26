@@ -127,6 +127,11 @@ _E_MPPC = tuple(2.0 + 0.1 * i for i in range(20)) + (15.75,)
 _EFF_MPPC = (0.602, 0.697, 0.784, 0.858, 0.933, 0.970, 0.990, 1.000, 0.978, 0.958, 0.920, 0.871, 0.803, 0.709, 0.622,
              0.547, 0.398, 0.249, 0.100, 0.000, 0.000)
 
+# the first _Y11_LONG points of the Y11 absorption table are the fiber-tester measurement (long component, scaled by
+# y11_scale); Y11_LONG_EMAX lies between the last of them and the first point of the Kuraray curve
+_Y11_LONG = 273
+Y11_LONG_EMAX = 0.5 * (_E_ABS_Y11[_Y11_LONG - 1] + _E_ABS_Y11[_Y11_LONG])
+
 DEFAULT_PPO_EMISSION = (_E_EM_PPO, _EM_PPO)
 DEFAULT_POPOP_EMISSION = (_E_EM_POPOP, _EM_POPOP)
 
@@ -150,7 +155,8 @@ def model(name="current", *, pmma_uv=0.15, y11_scale=0.85, tio2_scale=0.75, tau_
         rindex_pmma=pmma,
         rindex_fpe=G4Vector(pmma.e, pmma.v - 0.07),
         rindex_epoxy=G4Vector(_E_RINDEX_PS, [r - 0.04 for r in _RINDEX_PS]),
-        abs_y11=G4Vector(_E_ABS_Y11, [a * (y11_scale * 1000.0 if i < 273 else 1.0) for i, a in enumerate(_ABS_Y11_RAW)]),
+        abs_y11=G4Vector(_E_ABS_Y11, [a * (y11_scale * 1000.0 if i < _Y11_LONG else 1.0)
+                                        for i, a in enumerate(_ABS_Y11_RAW)]),
         qy_y11=G4Vector(_E_QY_Y11, _QY_Y11),
         em_y11=G4Vector(_E_EM_Y11, _EM_Y11),
         tau_y11=tau_y11,
@@ -170,6 +176,7 @@ def model(name="current", *, pmma_uv=0.15, y11_scale=0.85, tio2_scale=0.75, tau_
         refl_reflector=refl_reflector,
         fiber_end=fiber_end,
         rough_fiber_air=rough_fiber_air,
+        knobs=(("y11_scale", float(y11_scale)), ("tio2_scale", float(tio2_scale)), ("y11_long_emax", Y11_LONG_EMAX)),
     )
 
 

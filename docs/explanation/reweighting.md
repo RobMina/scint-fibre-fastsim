@@ -1,0 +1,49 @@
+# Reweighting recorded photon paths (route R-W)
+
+A lookup table is the photon transport for one fixed optical model. To fit the physics parameters a table bakes in,
+the table has to be a differentiable function of them. For the parameters that change only the probabilities of a
+photon's decisions, not its paths, `core.reweight` does this exactly from one recorded transport run.
+
+## What a record holds
+
+`run.generate(..., record=capacity)` (or `transport.Config(record_capacity=...)`) records every photon scored at
+SiPM 0. A photon's chain is split into stages, the photon between two emissions. Per stage the record keeps the
+energy, the path length in the scintillator and in the fiber core, the number of TiO2 reflections, the conversion that
+ended it (PS+PPO, POPOP, Y11, or scored) and the emission delay that started it (for the scintillation photon, the
+decay and rise draws). Per photon it keeps the arrival time, the bin, the reflector and SiPM-face reflections. With
+records off the kernel is traced without any of this, so the tables are unchanged (`tests/test_golden.py`); with records
+on, the tables are bit-identical to those of the same run without (`tests/test_reweight.py`).
+
+## The weight
+
+At parameters theta, a recorded photon gets w = p_theta(path) / p_theta0(path). The factors that depend on the
+parameters are:
+
+| Decision | Factor |
+|---|---|
+| flight through a material with absorber k | exp(-L / lambda_k(E)) per stage |
+| bulk absorption by k ending a stage | 1 / lambda_k(E) |
+| re-emission | quantum yield qy_k(E) |
+| TiO2, reflector, SiPM-face reflection | R(E) per reflection |
+| scoring | (1 - R_SiPM) x PDE(E) |
+| emission delays | exponential densities of the recorded draws |
+
+The sum of w over a bin's records, divided by the photons generated in it, is an unbiased estimate of the table entry
+at theta; photons that died at theta0 contribute nothing at any theta, so they need no record. `reweight.expected`
+returns the reweighted table and its effective sample size; `jax.grad` through it is exact. Path-changing parameters
+(refractive indices, geometry, surface finish) are out of scope: they need new transport.
+
+## Arrival times
+
+`expected` weights each photon's recorded time (importance weights on its delays). `arrival_density` instead
+integrates the delays: the arrival time is the transit time plus a sum of exponential delays, whose distribution is
+computed exactly by uniformization (equal decay times included). That costs no effective sample size in the time
+parameters but O(records x edges x terms) work and memory.
+
+## Limits
+
+- Every probability must stay in [0, 1] at theta: nothing clips a quantum yield or efficiency scaled above 1.
+- A decision with probability 0 at theta0 cannot be reweighted (a counter without a reflector cannot learn its
+  reflectivity).
+- The effective sample size falls away from theta0. Regenerate at the fitted point when it drops below the fraction the
+  fit sets, then refit.
