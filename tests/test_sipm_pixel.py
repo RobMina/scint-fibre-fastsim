@@ -216,3 +216,45 @@ def test_photon_map_wider_than_the_pixel_grid_is_refused():
     SP.check_map(np.ones((20, 20)), cfg)
     with pytest.raises(ValueError, match="photon map"):
         SP.check_map(np.ones(40), SP.SiPMConfig())
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_fixed_point_stop_when_stable_is_exact(dtype):
+    """_solve stops at the first round that leaves the active set unchanged and keeps that round's scan: fired and v
+    bit for bit as running every round and scanning once more, with cross-talk chains of 3 generations piled on few
+    pixels (recovery couples the hits), also when the set is still changing after the last round (rounds 1, 2)."""
+    pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from scintfibrefastsim.backends import sipm_pixel_jax as SJ
+    cfg = SP.SiPMConfig()
+    rng = np.random.default_rng(11)
+    npix = 41
+    n0, n1, n2, n3 = 600, 400, 250, 150
+    sizes = (n0, n1, n2, n3)
+    N = sum(sizes) + 64                                      # padded tail: invalid, sort key at the pad value
+    parent = np.full(N, -1)
+    lo = 0
+    for g in range(1, 4):                                    # parent: a hit of the previous generation
+        a, b = lo, lo + sizes[g - 1]
+        parent[b:b + sizes[g]] = rng.integers(a, b, sizes[g])
+        lo = b
+    valid = np.arange(N) < sum(sizes)
+    pix = rng.integers(0, 12, N) * npix + rng.integers(0, 12, N)   # 144 pixels, 1,400 hits: long coupled streams
+    slot = rng.integers(0, 3, N)
+    key = np.where(valid, slot * npix * npix + pix, np.iinfo(np.int64).max)
+    t = rng.uniform(0, 300, N)
+    t[sizes[0]:] = t[np.maximum(parent[sizes[0]:], 0)]      # cross-talk arrives with its parent
+    u = rng.uniform(0, 1, N)
+    dead = np.zeros(npix * npix, bool)
+    dead[rng.integers(0, npix * npix, 20)] = True
+    args = (jnp.asarray(key), jnp.asarray(t), jnp.asarray(u), jnp.asarray(parent), jnp.asarray(valid),
+            jnp.asarray(dead), cfg.overvoltage, cfg.time_constant, cfg.p1, cfg.p2)
+    for rounds in (0, 1, 2, 4, 6):                           # 6: the set is stable before the last round
+        ref = SJ._solve(*args, 8, 64, 64, rounds, npix, dtype=dtype, stop_when_stable=False)
+        new = SJ._solve(*args, 8, 64, 64, rounds, npix, dtype=dtype)
+        assert np.asarray(new[1]).dtype == np.dtype(dtype)
+        for a, b, name in zip(ref, new, ("fired", "v", "n_long", "max_long", "max_len")):
+            assert np.asarray(a).tobytes() == np.asarray(b).tobytes(), (rounds, name)
+    fired = np.asarray(ref[0])
+    assert fired[sizes[0]:sum(sizes)].any() and not fired[sum(sizes):].any()
+    assert int(new[2]) > 0                                   # the long table is exercised
