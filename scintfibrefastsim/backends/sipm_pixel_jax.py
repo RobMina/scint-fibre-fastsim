@@ -15,6 +15,12 @@ A pixel's response depends only on the earlier hits on the same pixel (recovery)
 Every hit carries its own pre-drawn uniform, so the fixed point is deterministic. Thermal noise is opt-in; trap
 afterpulses are not in the twin (``simulate`` refuses them).
 
+Approximation ``recovery=False`` (opt-in; default True): every hit lands on a fully recovered pixel (v = overvoltage,
+one PE), so a hit fires with p_fire(overvoltage) unless its pixel is dead, and no sort into pixel streams, scan or
+fixed point over recovery is needed; the photon pixels, the cross-talk candidates (edge and dead neighbours included)
+and every uniform are the same draws as with recovery, so the two agree hit for hit wherever no pixel is hit twice.
+Lost: recovery and saturation (a pixel hit again within a few time constants fires with the full charge).
+
 Precision: every kernel takes ``dtype`` (float32 or float64, static); floating inputs are cast to it and every
 floating creator and sampler names it (``scintfibrefastsim._device``). x64 is enabled at import (64-bit integers,
 keys, sort keys); only floating arrays follow ``dtype``.
@@ -124,6 +130,19 @@ def _solve(key_sort, t, u, parent, valid, dead, vov, tau, p1, p2, L, SL, LL, rou
     return f_s[inv] & active, v_s[inv], n_long, max_long, max_len
 
 
+@partial(jax.jit, static_argnames=("rounds", "dtype"))
+def _solve_recovered(u, parent, valid, dead_hit, vov, p1, p2, rounds, dtype=F64):
+    """_solve without recovery (approximation recovery=False): every pixel fully recovered, v = vov per hit, a hit
+    fires when it is active, its pixel live and u < p1 (1 - exp(-vov / p2)) (_solve's step at last = -inf); active is
+    resolved through the parents (a candidate is active when its parent is active and fires). Returns fired, v."""
+    u, vov, p1, p2 = (as_float(a, dtype) for a in (u, vov, p1, p2))
+    ok = valid & ~dead_hit & (u < p1 * (1.0 - jnp.exp(-vov / p2)))
+    par = jnp.maximum(parent, 0)
+    active = lax.fori_loop(0, rounds, lambda _, a: valid & jnp.where(parent >= 0, a[par] & ok[par], True),
+                           valid & (parent < 0))
+    return ok & active, jnp.full(u.shape, vov, dtype)
+
+
 CT_SAFETY = 1.25  # candidate buffer per generation = CT_SAFETY x expected + 8 sigma + 256 (no power-of-two rounding);
                   # overflow is flagged and the chunk redone on the host, never lost silently
 STREAM_L = 8      # short-table stream length: (SiPM, pixel) streams up to L hits (nearly all of them)
@@ -135,10 +154,10 @@ DRAWS = ("offset", "section")
 
 
 @partial(jax.jit, static_argnames=("NB", "M1", "M2", "M3", "Ntot", "L", "SL", "LL", "nx", "ny", "gens", "truncate",
-                                   "draws", "dtype"))
+                                   "draws", "recovery", "dtype"))
 def device_sipm(slot, t, valid, key, cum, ncol, dead, q_ct, vov, tau, p1, p2, cap,
                 NB, M1, M2, M3, Ntot, L, SL, LL, nx, ny, gens=GENERATIONS, *, pixel_override=None, truncate=False,
-                draws="offset", dtype=F64):
+                draws="offset", recovery=True, dtype=F64):
     """All of the SiPM stage in one jitted call, fixed shapes, no host round trip.
 
     slot [NB] SiPM slot per photon, t [NB], valid [NB]; cum: normalised cumulative photon map (row-major ``[nx, ny]``);
@@ -152,6 +171,8 @@ def device_sipm(slot, t, valid, key, cum, ncol, dead, q_ct, vov, tau, p1, p2, ca
     [NB, 2]). With "section" a hit's draws depend only on its index inside its own section, which is fixed by the
     data, so the charges are the same for any buffer sizes that hold the chunk (fixed capacities), not only the
     power-of-two buckets of device_buckets. Another realization than "offset", same distributions.
+    recovery: False is the approximation of the module docstring (every pixel fully recovered: no stream tables, so
+    L, SL and LL are unused and the long-stream outputs are 0); the draws are those of recovery=True.
     Returns per hit (photons first, then cross-talk candidates): slot, time, root photon index, fired, charge, pe, and
     an overflow flag (a candidate buffer filled up, or the long-stream table [SL, LL] was too small: retry with
     long_buckets(r), else rerun those inputs on the host path).
@@ -192,9 +213,13 @@ def device_sipm(slot, t, valid, key, cum, ncol, dead, q_ct, vov, tau, p1, p2, ca
         U = jnp.pad(U, (0, pad))
     else:
         U = jax.random.uniform(ku, (Ntot,), dtype=dtype)
-    ksort = jnp.where(V_, S_ * np2 + P_, jnp.iinfo(jnp.int64).max)
-    fired, v, n_long, max_long, max_len = _solve(ksort, T_, U, PAR, V_, dead, vov, tau, p1, p2, L, SL, LL, gens + 1,
-                                                 npix, dtype)
+    if recovery:
+        ksort = jnp.where(V_, S_ * np2 + P_, jnp.iinfo(jnp.int64).max)
+        fired, v, n_long, max_long, max_len = _solve(ksort, T_, U, PAR, V_, dead, vov, tau, p1, p2, L, SL, LL,
+                                                     gens + 1, npix, dtype)
+    else:
+        fired, v = _solve_recovered(U, PAR, V_, dead[jnp.clip(P_, 0, np2 - 1)], vov, p1, p2, gens + 1, dtype)
+        n_long = max_long = max_len = jnp.zeros((), jnp.int64)
     stream_over = (n_long > SL) | (max_long > LL)
     root = jnp.arange(Ntot)
     for _ in range(gens):
@@ -221,14 +246,18 @@ def truncate_of(cfg):
     return pid == "truncate"
 
 
-def run_device_sipm(args, cfg, *, pixel_override=None, draws="offset", dtype=F64, tables=None, device=None):
+def run_device_sipm(args, cfg, *, pixel_override=None, draws="offset", recovery=True, dtype=F64, tables=None,
+                    device=None):
     """device_sipm with the default long table, retried once with measured buckets on a stream overflow.
     tables: (L, SL, LL) first-attempt stream tables (default STREAM_L, LONG_SL, LONG_LL, read at call time).
+    recovery: False runs the approximation without recovery (device_sipm; no stream overflow, so no retry).
     device: the kernel to call (default device_sipm with this dtype); a caller's own wrapper binds its dtype
-    and receives only (*args, L, SL, LL, nx, ny, pixel_override=..., [truncate=, draws=])."""
+    and receives only (*args, L, SL, LL, nx, ny, pixel_override=..., [truncate=, draws=, recovery=])."""
     kw = {"truncate": True} if truncate_of(cfg) else {}    # lrint: the same call (and compile-cache key) as before
     if draws != "offset":
         kw["draws"] = draws
+    if not recovery:
+        kw["recovery"] = False
     if device is None:
         device = partial(device_sipm, dtype=check_dtype(dtype))
     L, SL, LL = tables or (STREAM_L, LONG_SL, LONG_LL)
@@ -297,7 +326,7 @@ def validate(cfg):
 
 
 def simulate(chan, time, photon, pmap, cfg, rng, key, t_end=1e5, max_photons=1 << 23,
-             *, t_start=0.0, thermal_chans=None, dtype=F64, host_fallback=None, run=None):
+             *, t_start=0.0, thermal_chans=None, dtype=F64, host_fallback=None, run=None, recovery=True):
     """JAX equivalent of sipm_pixel.simulate, with opt-in thermal noise and no traps.
 
     thermal_chans must list every eligible channel label once, including labels without photons. Thermal attempts are
@@ -306,6 +335,9 @@ def simulate(chan, time, photon, pmap, cfg, rng, key, t_end=1e5, max_photons=1 <
     ``host_fallback`` (default ``sipm_pixel.simulate``, the same signature) and the same rng, only when thermal_rate
     is zero. run: the device call per chunk, ``run(args, cfg)`` or ``run(args, cfg, pixel_override=...)`` (default
     ``run_device_sipm`` in ``dtype``; a caller's own run applies its dtype itself).
+    recovery: False is the approximation without recovery (module docstring); ``run`` then also receives
+    ``recovery=False``. Only a cross-talk candidate overflow can then send a chunk to ``host_fallback``, which runs its
+    own model (the NumPy pixel model by default, with recovery).
     """
     dtype = check_dtype(dtype)
     fallback = host_fallback or SP.simulate
@@ -366,11 +398,12 @@ def simulate(chan, time, photon, pmap, cfg, rng, key, t_end=1e5, max_photons=1 <
         args = (jnp.asarray(np.pad(slot_np.ravel(), (0, NB - n))), to_device(np.pad(time[a:b], (0, NB - n)), dtype),
                 jnp.arange(NB) < n, sub, cum, pmap.shape[1], dead_d, q_ct, cfg.overvoltage,
                 cfg.time_constant, cfg.p1, cfg.p2, cfg.capacitance, NB, *Ms, Ntot)
+        rkw = {} if recovery else {"recovery": False}
         if pixels is None:
-            r = run(args, cfg)
+            r = run(args, cfg, **rkw)
         else:
             override = jnp.asarray(np.pad(pixels[a:b], (0, NB - n), constant_values=-1))
-            r = run(args, cfg, pixel_override=override)
+            r = run(args, cfg, pixel_override=override, **rkw)
         if bool(r["overflow"]):
             if pixels is not None:
                 raise RuntimeError("sipm_pixel_jax: thermal device overflow; host fallback cannot preserve dark pixels")
