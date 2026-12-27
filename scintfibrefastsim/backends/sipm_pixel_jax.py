@@ -10,8 +10,10 @@ A pixel's response depends only on the earlier hits on the same pixel (recovery)
    last-discharge time as the carry; same-time hits on one pixel are handled one after the other, as an event queue
    does;
 3. the active set is solved by a fixed point: active(candidate) = active(parent) and fired(parent); fired depends on
-   the active hits before it on its pixel; iterated until stable (at most generations + 1 rounds; it stops at the
-   first round that leaves the active set unchanged and reuses that round's scan, the same values bit for bit).
+   the active hits before it on its pixel; iterated until stable or for at most ``rounds`` updates (``device_sipm``:
+   generations + 1; recovery can couple chains through shared pixels, so a deep chain may need more, and both loop
+   forms then return the same unconverged set). It stops at the first round that leaves the active set unchanged and
+   reuses that round's scan, the same values bit for bit.
 
 Every hit carries its own pre-drawn uniform, so the fixed point is deterministic. Thermal noise is opt-in; trap
 afterpulses are not in the twin (``simulate`` refuses them).
@@ -63,9 +65,9 @@ def _gather(arr_sorted, fill, di):
     return jnp.concatenate([arr_sorted, jnp.array([fill], arr_sorted.dtype)])[di]
 
 
-@partial(jax.jit, static_argnames=("L", "SL", "LL", "rounds", "npix", "dtype", "stop_when_stable"))
+@partial(jax.jit, static_argnames=("L", "SL", "LL", "rounds", "npix", "dtype", "stop_when_stable", "diagnostics"))
 def _solve(key_sort, t, u, parent, valid, dead, vov, tau, p1, p2, L, SL, LL, rounds, npix, dtype=F64,
-           stop_when_stable=True):
+           stop_when_stable=True, diagnostics=False):
     """Sort hits into pixel streams, then the fixed point over the active set.
 
     Streams of at most L hits go to a short table [N, L]; longer streams (rare) go to a long table [SL, LL], so a few
@@ -76,7 +78,11 @@ def _solve(key_sort, t, u, parent, valid, dead, vov, tau, p1, p2, L, SL, LL, rou
     streams once more for the final active set. With ``stop_when_stable`` (default) it stops as soon as an update leaves
     the active set unchanged and keeps that round's scan, which was taken on the final set: the same values bit for
     bit (every later round and the final scan would repeat it), one or more stream scans fewer. False runs every
-    round (the reference for the tests)."""
+    round (the reference for the tests, and the form to use for reverse-mode gradients through v: lax.while_loop
+    has none). diagnostics (with stop_when_stable, for the tests): also return the updates run and whether the set
+    was still changing after the last one (True: the final set was scanned again)."""
+    if diagnostics and not stop_when_stable:
+        raise ValueError("diagnostics needs stop_when_stable")
     t, u, vov, tau, p1, p2 = (as_float(a, dtype) for a in (t, u, vov, tau, p1, p2))
     np2 = npix * npix
     N = t.shape[0]
@@ -137,7 +143,7 @@ def _solve(key_sort, t, u, parent, valid, dead, vov, tau, p1, p2, L, SL, LL, rou
         return i + 1, new_active, jnp.any(new_active != active), fired, v
 
     zero_f, zero_v = jnp.zeros(N, bool), jnp.zeros(N, dtype)
-    _, active, changed, fired, v = lax.while_loop(lambda s: (s[0] < rounds) & s[2], body,
+    n_updates, active, changed, fired, v = lax.while_loop(lambda s: (s[0] < rounds) & s[2], body,
                                                   (0, active0, jnp.array(True), zero_f, zero_v))
 
     def rescan(_):                                   # still changing after `rounds` updates: scan the final set
@@ -145,6 +151,8 @@ def _solve(key_sort, t, u, parent, valid, dead, vov, tau, p1, p2, L, SL, LL, rou
         return f_s[inv], v_s[inv]
 
     fired, v = lax.cond(changed, rescan, lambda _: (fired, v), None)
+    if diagnostics:
+        return fired & active, v, n_long, max_long, max_len, n_updates, changed
     return fired & active, v, n_long, max_long, max_len
 
 
