@@ -8,7 +8,7 @@
 | `binning.Binning` | Photon-source bins |
 | `optics` / `materials` | Geant4-matched optical building blocks; `current` model |
 | `transport` / `run` | JAX device transport and host driver (`stats` includes `package_version`); opt-in per-photon path records (`Config.record_capacity`, `generate(record=...)` returns `path_record`) |
-| `reweight` | Route R-W: `PathRecord` (`save`, `load`, `device`, `bytes_per_photon`), `weights`, `expected` (the reweighted table: `nall`, `hta`, `hea`, `pe`, `pe_var`, `ess`), `arrival_density` (delays integrated analytically), `delay_survival`, `PARAMS` / `WEIGHT_PARAMS` / `TIME_PARAMS`; exact and differentiable in JAX ([explanation](../explanation/reweighting.md)) |
+| `reweight` | Route R-W: `PathRecord` (`save`, `load`, `device`, `bytes_per_photon`, `optical_depth`), `weights`, `expected` (the reweighted table: `nall`, `hta`, `hea`, `pe`, `pe_var`, `ess`, `untrusted`), `arrival_density` (delays integrated analytically), `delay_survival`, `PARAMS` / `WEIGHT_PARAMS` / `TIME_PARAMS`; exact and differentiable in JAX ([explanation](../explanation/reweighting.md)) |
 
 ## `scintfibrefastsim.backends`
 

@@ -48,6 +48,12 @@ Arrival times, two ways:
   by uniformization (exact for equal decay times; truncation reported). No importance weights on the time parameters,
   so their changes cost no effective sample size. Cost O(records x edges x terms).
 
+Untrusted records: a record whose path has optical depth above ``max_depth`` at theta0 (sum over its stages of L /
+lambda for every absorber; default 50, survival below e^-50) is a path the density says cannot occur, so its density
+is not trusted. Its weight is held at 1 at every theta (it keeps its theta0 contribution and gets no gradient), so one
+such record cannot overflow a table. ``PathRecord.optical_depth`` gives the depths; ``expected`` reports the count
+(``untrusted``).
+
 The effective sample size (Kish: (sum w)^2 / sum w^2) says how far from theta0 the estimate stays useful; regenerate
 at the fitted point when it drops below the fraction a fit sets.
 """
@@ -171,17 +177,40 @@ class PathRecord:
             tables = {k: (z[f"tab_{k}_0"], z[f"tab_{k}_1"]) for k in TABLES}
             return cls(bins=z["bins"], gen=z["gen"], arrays=arrays, tables=tables, **meta)
 
-    def device(self, dtype=None):
-        """The record on the device (a pytree, to pass to jitted functions), in ``dtype`` (default: the run's)."""
+    def optical_depth(self):
+        """Per record, the optical depth of its path at theta0: sum over stages of L / lambda0 of each absorber
+        (PS+PPO and POPOP over the scintillator path, Y11 over the fiber-core path), in float64. Absorbers whose
+        lambda0 is 0 at the stage energy are left out (as in the density)."""
+        A = self.arrays
+        nst = A["nst"].astype(np.int64)
+        S = A["E"].shape[1]
+        valid = np.arange(S)[None, :] < nst[:, None]
+        E = A["E"].astype(np.float64)
+
+        def lam(k):
+            e, v = self.tables[k]
+            return np.interp(E, np.asarray(e, np.float64), np.asarray(v, np.float64))
+
+        def term(L, lm):
+            ok = valid & (lm > 0)
+            return np.where(ok, L.astype(np.float64) / np.where(ok, lm, 1), 0)
+
+        return np.sum(term(A["lsc"], lam("abs_psppo")) + term(A["lsc"], lam("abs_popop")) +
+                      term(A["lco"], lam("abs_y11")), 1)
+
+    def device(self, dtype=None, max_depth=50.0):
+        """The record on the device (a pytree, to pass to jitted functions), in ``dtype`` (default: the run's).
+        Records whose theta0 optical depth exceeds ``max_depth`` keep weight 1 at every theta (module docstring)."""
         if not self.complete:
             raise ValueError(f"incomplete path record (lost {self.lost}, overflow {self.overflow}): the estimate "
                              "would miss those photons; rerun with a larger record buffer or more record_stages")
-        return DeviceRecord.build(self, dtype or self.dtype)
+        return DeviceRecord.build(self, dtype or self.dtype, max_depth)
 
 
 @jax.tree_util.register_pytree_node_class
 class DeviceRecord:
-    """A PathRecord on the device: ``a`` the arrays (with valid [n, S], tns, E_last, transit), ``tab`` the generating
+    """A PathRecord on the device: ``a`` the arrays (with valid [n, S], tns, E_last, transit, and trusted: the
+    record's theta0 optical depth is at most max_depth), ``tab`` the generating
     tables, ``gen`` the photons per bin; ``meta`` static (simtype, number of bins, theta0, reflector, dtype)."""
 
     def __init__(self, a, tab, gen, meta):
@@ -215,7 +244,7 @@ class DeviceRecord:
         return jnp.float64 if self.meta[4] == "float64" else jnp.float32
 
     @classmethod
-    def build(cls, rec, dtype):
+    def build(cls, rec, dtype, max_depth=50.0):
         f = jnp.float64 if dtype == "float64" else jnp.float32
         A = rec.arrays
         a = {k: jnp.asarray(A[k], f) for k in _FLOATS}
@@ -229,6 +258,7 @@ class DeviceRecord:
         tr = jnp.asarray(A["t"])
         a["tns"] = jnp.maximum(jnp.floor(tr + jnp.asarray(0.5, tr.dtype)), 0).astype(jnp.int32)
         a["transit"] = a["t"] - a["rise"] - jnp.sum(jnp.where(a["valid"], a["dly"], 0), 1)
+        a["trusted"] = jnp.asarray(rec.optical_depth() <= max_depth) if rec.n else jnp.zeros(0, bool)
         tab = {}
         for k in TABLES:
             e, v = rec.tables[k]
@@ -323,8 +353,10 @@ def _log_delays(drec, th):
 
 def weights(drec, params, time=True):
     """Per recorded photon, w = p_params(path) / p_theta0(path) (exactly 1 at theta0). ``time``: include the
-    densities of the emission delays (False: the weight of the expected count, which the time parameters leave)."""
-    return jnp.exp(log_density(drec, params, time) - log_density(drec, drec.theta0, time))
+    densities of the emission delays (False: the weight of the expected count, which the time parameters leave).
+    Untrusted records (theta0 optical depth above max_depth, see PathRecord.device) keep weight 1."""
+    dl = log_density(drec, params, time) - log_density(drec, drec.theta0, time)
+    return jnp.exp(jnp.where(drec.a["trusted"], dl, 0))
 
 
 def effective_sample_size(w):
@@ -339,7 +371,8 @@ def expected(drec, params, time=True):
     nall [bins]: expected SiPM-0 arrivals (sum of w); hta [bins, NT]: arrivals per 1 ns time bin floor(t + 0.5) < NT
     (time weights when ``time``); hea [bins, NE]: per number of fiber emissions; pe = nall / gen and pe_var (its
     variance estimate, sum w^2 / gen^2); ess, ess_bin: effective sample size overall and per bin (count weights);
-    ess_time: overall, with the time weights. At theta0 nall, hta, hea equal the transport's histograms."""
+    ess_time: overall, with the time weights; untrusted: records held at weight 1 (PathRecord.device). At theta0
+    nall, hta, hea equal the transport's histograms."""
     a, nb = drec.a, drec.nbins
     w = weights(drec, params, time=False)
     wt = weights(drec, params, time=True) if time else w
@@ -352,7 +385,7 @@ def expected(drec, params, time=True):
     g = jnp.where(drec.gen > 0, drec.gen, 1)
     return dict(nall=nall, hta=hta.reshape(nb, NT), hea=hea.reshape(nb, NE), pe=nall / g, pe_var=w2 / (g * g),
                 ess=effective_sample_size(w), ess_bin=jnp.where(w2 > 0, nall * nall / jnp.where(w2 > 0, w2, 1), 0),
-                ess_time=effective_sample_size(wt))
+                ess_time=effective_sample_size(wt), untrusted=jnp.sum(~a["trusted"]))
 
 
 # ------------------------------------------------------------------------------------- analytic delay kernel

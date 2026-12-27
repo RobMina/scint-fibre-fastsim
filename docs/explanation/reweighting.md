@@ -51,5 +51,9 @@ parameters but O(records x edges x terms) work and memory.
   "lambert" they are exact.
 - A decision with probability 0 at theta0 cannot be reweighted (a counter without a reflector cannot learn its
   reflectivity).
+- A record whose path has optical depth above `max_depth` at theta0 (`PathRecord.optical_depth`: the sum over its
+  stages of L / lambda for every absorber; default 50) is one the density says cannot occur. Its weight would overflow
+  as soon as an absorption length grows, so it keeps weight 1 at every theta (`expected` reports the count as
+  `untrusted`). In an 18M-record production sample one record had depth about 4700 (cause under study).
 - The effective sample size falls away from theta0. Regenerate at the fitted point when it drops below the fraction the
   fit sets, then refit.
