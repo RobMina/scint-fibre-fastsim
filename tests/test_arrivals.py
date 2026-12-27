@@ -173,8 +173,15 @@ def test_substep_stride_keeps_photon_totals_and_the_law(dtype):
         narr, t, ri = kernel(M, nk)
         assert np.array_equal(np.bincount(ri, minlength=R), nk)
         assert np.all((t >= rows["t0"][ri] - 1e-3) & (t <= rows["t1"][ri] + 1e-3))   # group centres in the step
-        n_fine = np.asarray(kernel(1, rows["nsub"])[0]).sum(0)
+        fine_narr, _, fine_ri = kernel(1, rows["nsub"])
+        n_fine = fine_narr.sum(0)
         n_coarse = narr.sum(0)
+        # exact per row where every substep is in a bin (probability 1): the groups, the last one the remainder,
+        # carry exactly the row's photon total
+        row_fine = np.bincount(fine_ri, fine_narr[:, 0], minlength=R)
+        inside = row_fine == rows["n_scint"] * rows["nsub"]
+        assert np.any(inside & (rows["n_scint"] > 0) & (rows["nsub"] % M != 0)), M   # partial last groups checked
+        np.testing.assert_array_equal(np.bincount(ri, narr[:, 0], minlength=R)[inside], row_fine[inside])
         assert n_fine[0] > 0
         assert np.all(np.abs(n_coarse / np.maximum(n_fine, 1) - 1) < 0.05), (M, n_coarse, n_fine)
         got = np.bincount(ri, narr[:, 0], minlength=R)

@@ -74,7 +74,11 @@ class DeviceTable:
     def __init__(self, L, dtype=F64, order=ORDER, stride=1):
         if L.fiber_decay_time != 0:
             raise NotImplementedError("arrivals_jax assumes zero fibre decay time")
-        if isinstance(stride, bool) or int(stride) != stride or stride < 1:
+        try:
+            ok = not isinstance(stride, bool) and int(stride) == stride and stride >= 1
+        except (TypeError, ValueError):
+            ok = False
+        if not ok:
             raise ValueError(f"stride must be a positive integer, not {stride!r}")
         self.stride = int(stride)               # kernel A substep groups (module docstring); 1: the exact loop
         self.dtype = dtype = check_dtype(dtype)
