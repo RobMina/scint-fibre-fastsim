@@ -65,7 +65,7 @@ def generate(counter, binning, simtype, bins, nphot, dtype="float64", seed=1, la
             n = int(aux["nrec"])
             k = min(n, int(record))
             if k:
-                chunks.append({kk: np.asarray(v)[:k] for kk, v in acc["rec"].items()})
+                chunks.append(drain(acc["rec"], k))
             lost += n - k
             aux = dict(aux, nrec=jnp.zeros_like(aux["nrec"]))
         n_calls += 1
@@ -86,6 +86,7 @@ def generate(counter, binning, simtype, bins, nphot, dtype="float64", seed=1, la
             cur = small
             t_compact = time.time() - t0 if t_compact is None else t_compact
     wall = time.time() - t0
+    acc = {k_: v for k_, v in acc.items() if k_ != "rec"}           # free the last call's record buffer
     rec_extra = {}
     if record:
         rec_extra = dict(rec_lost=int(lost), rec_kept=int(sum(len(c["t"]) for c in chunks)),
@@ -107,7 +108,18 @@ def generate(counter, binning, simtype, bins, nphot, dtype="float64", seed=1, la
             chunks, simtype=simtype, bins=out["bins"], gen=out["gen"], model=T.M.get(model or T.M.DEFAULT_MODEL),
             reflector=counter.reflector, dtype=dtype, stages=int(record_stages), lost=int(lost),
             overflow=int(aux["rec_ovf"]), complete=bool(np.all(out["complete"])))
+        chunks.clear()                                                 # the assembled arrays are the only copy
     return out
+
+
+def drain(buf, k):
+    """The first ``k`` records of the device buffer ``buf`` as host arrays that own their memory. A plain slice of
+    ``np.asarray(v)`` is a view that keeps the whole buffer copy alive: one buffer per call held to the end of the run.
+    Only a power-of-two prefix (at most 2k rows, at most log2(capacity) slice shapes) leaves the device."""
+    def take(v):
+        kb = min(int(v.shape[0]), 1 << max(int(k) - 1, 0).bit_length())
+        return np.array(np.asarray(v[:kb])[:k])
+    return {kk: take(v) for kk, v in buf.items()}
 
 
 def _result(bins, nphot, simtype, s, aux, acc, extra):
