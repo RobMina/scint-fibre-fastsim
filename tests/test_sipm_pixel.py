@@ -216,3 +216,77 @@ def test_photon_map_wider_than_the_pixel_grid_is_refused():
     SP.check_map(np.ones((20, 20)), cfg)
     with pytest.raises(ValueError, match="photon map"):
         SP.check_map(np.ones(40), SP.SiPMConfig())
+
+
+def _fixed_point_case(sizes, side, seed=11):
+    """Cross-talk chains of 3 generations piled on side x side pixels of a 41 x 41 SiPM (recovery couples the hits)."""
+    import jax.numpy as jnp
+    cfg = SP.SiPMConfig()
+    rng = np.random.default_rng(seed)
+    npix = 41
+    N = sum(sizes) + 64                                      # padded tail: invalid, sort key at the pad value
+    parent = np.full(N, -1)
+    lo = 0
+    for g in range(1, 4):                                    # parent: a hit of the previous generation
+        a, b = lo, lo + sizes[g - 1]
+        parent[b:b + sizes[g]] = rng.integers(a, b, sizes[g])
+        lo = b
+    valid = np.arange(N) < sum(sizes)
+    pix = rng.integers(0, side, N) * npix + rng.integers(0, side, N)
+    slot = rng.integers(0, 3, N)
+    key = np.where(valid, slot * npix * npix + pix, np.iinfo(np.int64).max)
+    t = rng.uniform(0, 300, N)
+    t[sizes[0]:] = t[np.maximum(parent[sizes[0]:], 0)]      # cross-talk arrives with its parent
+    u = rng.uniform(0, 1, N)
+    dead = np.zeros(npix * npix, bool)
+    dead[rng.integers(0, npix * npix, 20)] = True
+    return npix, (jnp.asarray(key), jnp.asarray(t), jnp.asarray(u), jnp.asarray(parent), jnp.asarray(valid),
+                  jnp.asarray(dead), cfg.overvoltage, cfg.time_constant, cfg.p1, cfg.p2)
+
+
+def _check_stop_when_stable(sizes, side, rounds_list, dtype, LL):
+    from scintfibrefastsim.backends import sipm_pixel_jax as SJ
+    npix, args = _fixed_point_case(sizes, side)
+    branch = {}
+    for rounds in rounds_list:
+        ref = SJ._solve(*args, 8, 64, LL, rounds, npix, dtype=dtype, stop_when_stable=False)
+        new = SJ._solve(*args, 8, 64, LL, rounds, npix, dtype=dtype, diagnostics=True)
+        assert np.asarray(new[1]).dtype == np.dtype(dtype)
+        for a, b, name in zip(ref, new, ("fired", "v", "n_long", "max_long", "max_len")):
+            assert np.asarray(a).tobytes() == np.asarray(b).tobytes(), (rounds, name)
+        branch[rounds] = (int(new[5]), bool(new[6]))
+    fired = np.asarray(ref[0])
+    assert fired[sizes[0]:sum(sizes)].any() and not fired[sum(sizes):].any()
+    assert int(new[2]) > 0                                   # the long table is exercised
+    return branch
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_fixed_point_stop_when_stable_is_exact(dtype):
+    """_solve stops at the first round that leaves the active set unchanged and keeps that round's scan: fired and v
+    bit for bit as running every round and scanning once more. Both branches are checked: rounds=1 is still changing
+    after its update (the final set is scanned again), rounds=6 stops before its last update (that round's scan is
+    kept)."""
+    pytest.importorskip("jax")
+    branch = _check_stop_when_stable((300, 200, 125, 75), 7, (1, 6), dtype, LL=32)
+    assert branch[1] == (1, True)
+    n6, changed6 = branch[6]
+    assert not changed6 and 1 < n6 < 6, branch
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_fixed_point_stop_when_stable_is_exact_long(dtype):
+    """The long variant: 1,400 hits on 144 pixels, rounds 0 (no update: the initial set scanned), 1, 2, 4 and 6."""
+    pytest.importorskip("jax")
+    branch = _check_stop_when_stable((600, 400, 250, 150), 12, (0, 1, 2, 4, 6), dtype, LL=64)
+    assert branch[0] == (0, True) and branch[1] == (1, True)
+    assert not branch[6][1], branch
+
+
+def test_fixed_point_diagnostics_need_stop_when_stable():
+    pytest.importorskip("jax")
+    from scintfibrefastsim.backends import sipm_pixel_jax as SJ
+    npix, args = _fixed_point_case((20, 10, 5, 2), 4)
+    with pytest.raises(ValueError, match="diagnostics"):
+        SJ._solve(*args, 8, 64, 32, 2, npix, stop_when_stable=False, diagnostics=True)
