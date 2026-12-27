@@ -61,6 +61,13 @@ q, adc, t, hit = nova_apd.sample(key, pe, time, NOVA_APD, NOVA_ND_READOUT)   # J
 out = NovaAPDBackend(n_channels=32).detect(arrivals, seed=1)            # PhotosensorBackend over Arrival lists
 ```
 
+`nova_apd.sample_live(key, pe, time, p, ro, capacity=C)` returns the same draw bit for bit, plus an overflow count.
+It draws the photoelectron counts for the lit channels only (at most C with `pe != 0`; the overflow must be 0). The
+gain, per-sample noise, time and ceiling draws stay dense, so unlit channels still get their noise hits. The exact
+Poisson loops over the whole array until its slowest element finishes, so with mostly unlit channels this is cheaper.
+It needs jax >= 0.12.1 (`live_poisson_jax.live_poisson_supported()`, a one-time check against the dense draw on the
+backend in use). CI checks the bit-for-bit equality on CPU; on another backend, compare once before relying on it.
+
 `nova_apd.timing_crb(pe, p, ro)` is the Cramér–Rao bound on the hit time of a joint charge-and-time fit to the
 DCS samples of this front end, with no free parameter.
 - Against public NOvA data ([validation/nova_cell](../../validation/nova_cell/README.md)), the bound reproduces

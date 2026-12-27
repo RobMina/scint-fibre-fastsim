@@ -14,6 +14,9 @@ rejection loop stops updating an element once it is accepted, so every element k
 depends only on the key, its flat (row-major) position and its parameters. Same laws as the JAX samplers; a different
 random stream, so these are opt-in and nothing uses them by default.
 
+``live_poisson`` and ``live_poisson_supported`` are re-exported from :mod:`scintfibrefastsim.live_poisson_jax`, which
+(unlike this module) leaves ``jax_enable_x64`` as it is.
+
 Precision: ``dtype`` (float32 or float64) is the float of the parameters (and of the binomial result). x64 is enabled
 at import (int64 counts, 64-bit keys and indices).
 """
@@ -24,6 +27,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from ._device import as_float, check_dtype
+from .live_poisson_jax import live_poisson, live_poisson_supported  # noqa: F401  (re-exported)
 
 jax.config.update("jax_enable_x64", True)
 
