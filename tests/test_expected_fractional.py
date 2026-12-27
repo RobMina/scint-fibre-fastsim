@@ -72,22 +72,23 @@ def test_fractional_values_are_continuous_and_follow_their_derivative(case2, dty
 
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_near_tangent_crossings_enter_and_leave(dtype):
-    # chords grazing the corner arcs (crossing cosine down to 1e-4): the two crossings of an arc lie within 0.15
-    # substep and their signs come from the roots' order (one entry, one exit), so their fractions nearly cancel and
-    # the fractional value stays within that of the substep sum per row (two crossings taken as entries would move it
-    # by up to a substep's light per arc)
-    rows = grazing_rows(np.array([1e-4, 1e-3, 4e-3]), n_dup=2)
+    # chords along the width just inside the x > 0 face, entering through one rounded corner and leaving through the
+    # other at crossing cosines down to 1e-4 (1e-3 in float32, where a start closer to the face rounds onto it): each
+    # crossing's sign comes from its root's order, so against substeps 10 times finer the fractional light (first
+    # source) stays within a few tenths of a substep per row, and closer than the substep sum's (that errs by up to
+    # half a substep per crossing; a sign that is zero or flipped near tangency would err by as much)
+    cos = np.array([1e-4, 1e-3, 4e-3]) if dtype == "float64" else np.array([1e-3, 4e-3])
+    rows = grazing_rows(cos, n_dup=2)
+    ets = tables(2)[1]
     nsub = nsub_of(rows)
-    et = tables(2)[1][dtype]
-
-    def run(boundary):
-        r = dict(rows, s=jnp.asarray(rows["s"], dtype), nsub=nsub)
-        return np.asarray(EJ.expected_arrivals(et, r, len(nsub), chunk=1 << 10, boundary=boundary)["counts"],
-                          np.float64)
-
-    on, fr = run(True), run("fractional")
-    diff = np.abs(fr - on) / (on / nsub)
-    assert np.all(np.isfinite(fr)) and diff.max() < 0.3, (dtype, diff)
+    ref = np.asarray(per_source(ets["float64"], rows, nsub_of(rows, REF_FACTOR), 0.0, boundary=False,
+                                chunk=1 << 14), np.float64)[0]
+    on = np.asarray(per_source(ets[dtype], rows, nsub, 0.0, boundary=True), np.float64)[0]
+    fr = np.asarray(per_source(ets[dtype], rows, nsub, 0.0, boundary="fractional"), np.float64)[0]
+    assert np.all(ref > 0) and np.all(np.isfinite(fr)), (dtype, ref, fr)
+    unit = ref / nsub                                   # one substep's light per photon
+    e_on, e_fr = np.abs(on - ref) / unit, np.abs(fr - ref) / unit
+    assert e_fr.max() < 0.3 and e_fr.mean() < 0.5 * e_on.mean(), (dtype, e_fr, e_on)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
