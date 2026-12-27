@@ -584,9 +584,11 @@ def test_target_zero_length_gives_zero_weight(table, lo, hi, length, conv):
     assert not np.isnan(w).any()
     A = rec.arrays
     valid = np.arange(A["E"].shape[1])[None, :] < A["nst"][:, None]
-    zero = valid & (a.value(A["E"].astype(np.float64)) == 0)
+    E = A["E"].astype(np.float64)
+    zero = valid & (a.value(E) == 0)
     hit = np.any(zero & ((A[length] > 0) | (A["kind"] == conv)), 1)
-    spared = np.any(zero, 1) & ~hit
+    same = a.value(E) == x.value(E)                    # zeroing the points also changes the neighbouring intervals
+    spared = np.any(zero, 1) & ~hit & np.all(~valid | zero | same, 1)
     assert hit.sum() > 0
     np.testing.assert_array_equal(w[hit], 0.0)
     assert np.all(np.isfinite(w[~hit])) and np.all(w[~hit] > 0)
