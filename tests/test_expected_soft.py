@@ -15,7 +15,7 @@ import jax.numpy as jnp  # noqa: E402
 
 from scintfibrefastsim.response import expected_jax as EJ  # noqa: E402
 from test_expected_boundary import (AVG, DTYPES, FSEP, HRY, HT, HW, REF_FACTOR, nsub_of,  # noqa: E402
-                                    tables)
+                                    per_source, tables)
 
 PAD = 1.0                               # mm past the strip on both sides (>= 5 soft widths)
 
@@ -113,11 +113,29 @@ def test_soft_derivatives_follow_differences_through_tangency(dtype):
     np.testing.assert_allclose(d32, d64, rtol=0, atol=2e-3 * np.abs(d64).max())
 
 
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("nf", [1, 2])
+def test_soft_fibre_light_through_the_fibre_centres(nf, dtype):
+    # across the thickness through each fibre's centre: the distance to the disc's edge is linear along the row there,
+    # so the soft disc holds the hard fibre light (to the table's slope across the edge), with one fibre as with two
+    # (a union of a disc with itself would add about a soft width per crossing)
+    centres = [0.0] if nf == 1 else [-FSEP / 2, FSEP / 2]
+    rows = rows_across("x", centres)
+    nsub = nsub_of(rows)
+    L, ets = tables(nf)
+    ref = np.asarray(per_source(ets["float64"], rows, nsub_of(rows, REF_FACTOR), np.zeros(3), boundary="fractional"),
+                     np.float64)[2]
+    soft = np.asarray(per_source(ets[dtype], rows, nsub, np.zeros(3), boundary="soft"), np.float64)[2]
+    assert np.all(ref > 0)
+    np.testing.assert_allclose(soft, ref, rtol=0.02)
+
+
 def test_soft_width_is_checked_and_sets_the_model():
     rows = rows_across("y", [0.0])
     nsub = nsub_of(rows)
     et = tables(2)[1]["float64"]
-    with pytest.raises(ValueError):
-        light(et, rows, nsub, "soft", w=0.0)
+    for w in (0.0, -0.1, np.inf, np.nan):
+        with pytest.raises(ValueError):
+            light(et, rows, nsub, "soft", w=w)
     a, b = (np.asarray(light(et, rows, nsub, "soft", w)) for w in (0.1, 0.2))
     assert np.all(np.isfinite(a)) and not np.allclose(a, b, rtol=1e-6)

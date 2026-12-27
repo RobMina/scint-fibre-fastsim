@@ -46,11 +46,11 @@ values then differ from the sampled chain's substep sum by that quadrature, at m
 That sum is continuous but not smooth: a segment that grazes a hole, a rounded corner or a fibre disc loses light like
 the square root of its depth, whose derivative is unbounded, a wall a minimiser stops at. ``boundary="soft"`` has no
 crossing points: each substep weighs by a smooth membership over a width ``soft_width`` (:func:`_soft_members`), a
-blurred-boundary model whose values and derivatives of every order are smooth (its rows must reach a few widths past the
-strip). Not modelled, so documented differences to the sampled chain: the ``min(1, ...)`` clamp of the arrival
-probability (``clamped`` counts substeps where ``prob x dev x exp(-mu z)`` exceeds 1, where the two differ), the sensor
-stage's window cut on arrival times, and fibre emission delays (tables with a nonzero fibre decay time are refused, as
-by ``arrivals_jax``).
+blurred-boundary model whose values and derivatives are continuous (bar the kinks noted at :func:`_soft_members`; its
+rows must reach a few widths past the strip). Not modelled, so documented differences to the sampled chain: the
+``min(1, ...)`` clamp of the arrival probability (``clamped`` counts substeps where ``prob x dev x exp(-mu z)``
+exceeds 1, where the two differ), the sensor stage's window cut on arrival times, and fibre emission delays (tables
+with a nonzero fibre decay time are refused, as by ``arrivals_jax``).
 
 Rows (``R``, padded rows have ``nsub = 0``): ``s``, ``d`` [R, 3] segment start and extent in the sensor's table frame;
 ``t0``, ``t1`` times at the ends; ``beta``, ``theta`` (fibre-Cerenkov keys); ``dev``; ``mu``; ``kdel`` (optional,
@@ -68,6 +68,7 @@ from __future__ import annotations
 
 from functools import partial
 
+import math
 import numpy as np
 
 import jax
@@ -253,12 +254,16 @@ def _safe_norm(a, b):
 def _soft_members(x, y, z, const, w):
     """Soft membership (``boundary="soft"``): per point, the weights in (0, 1) of the scintillator and of the fibre
     discs, products of logistic functions of the signed distance to each boundary (negative inside) over ``w``: the
-    rounded rectangle (exact distance), the length, and the holes ((F - 1) / |grad F| for the ellipse F = 1, with
-    |grad F| floored smoothly at half its smallest value on the ellipse, so finite at the centre); the fibre weight
-    is that of the union of the discs less the scintillator's. Smooth in the position everywhere but on the medial
-    axes of the rounded rectangle and of |y| (a kink with the logistic's tail as its size, below 1e-20 at w <= 0.3 mm
-    of the 9.6 mm half thickness). Also the radius and the centre offset of the fibre nearer in y (the keys of the
-    fibre source, continuous except at y = 0, where that weight is nil)."""
+    rounded rectangle (exact distance), the length, and the holes ((F - 1) / |grad F| for the ellipse F = 1, with a
+    constant of half the smallest |grad F| on the ellipse added to it in quadrature, so finite at the centre: the
+    hole's edge is a few % wider than ``w``, its zero crossing unmoved); the fibre weight is that of the union of the
+    discs (one disc when there is one fibre) less the scintillator's. Continuous with a continuous first derivative
+    nearly everywhere: the rectangle's distance has a gradient jump on its medial axis, which reaches the corner arcs'
+    centres ``crad`` inside the boundary (a jump of the weight's gradient of about sqrt(2) / w x exp(-crad / w): 6e-5
+    per mm at crad = 1.75 mm, w = 0.15 mm; O(1 / w) at the corner itself when crad = 0), and its second derivative
+    jumps where an arc meets a flat face; the y medial axis of the fibres lies where their weights are nil. Also the
+    radius and the centre offset of the fibre nearer in y (the keys of the fibre source, continuous except at y = 0,
+    where that weight is nil)."""
     hT, hW, hL, fsep, hrx, hry, frad, crad = const
     ax, ay = jnp.abs(x), jnp.abs(y)
     qx, qy = ax - (hT - crad), ay - (hW - crad)
@@ -273,7 +278,7 @@ def _soft_members(x, y, z, const, w):
     r = _safe_norm(x, ry)
     f0 = jax.nn.sigmoid((frad - _safe_norm(x, y + fsep / 2)) / w)
     f1 = jax.nn.sigmoid((frad - _safe_norm(x, y - fsep / 2)) / w)
-    infb = in_len * (f0 + f1 - f0 * f1) * (1.0 - insc)
+    infb = in_len * (f0 + f1 - f0 * f1 if fsep > 0 else f0) * (1.0 - insc)   # one fibre: f0 == f1, one disc
     return insc, infb, ry, r
 
 
@@ -567,9 +572,9 @@ def _kernel(et, SB, n_slots, chunk, interpolation, with_hist, hist_sources=TABLE
                        1)
         G = grid_edges.shape[0] - 1
 
-        def add(carry, i, name, keys, use, wraw, t, slot, base=None):
+        def add(carry, i, name, keys, use, wraw, t, slot, base=None, inside=None):
             """Accumulate one source's expected arrivals of points with weights ``wraw`` where ``use``; ``base`` (the
-            probability factor) counts clamped points."""
+            probability factor) counts clamped points (only where ``inside``, if given)."""
             counts, tsum, hist, clamped, by_src = carry
             tm = mean[name]
             pos, ok = _source_positions(tm, order[name], keys, edges, nearest)
@@ -584,7 +589,8 @@ def _kernel(et, SB, n_slots, chunk, interpolation, with_hist, hist_sources=TABLE
             by_src = by_src.at[i, slot].add(a)
             tsum = tsum.at[slot].add(a * t + w * y[:, 1])
             if base is not None:
-                clamped = clamped + jnp.sum(use & (y[:, 0] * base > 1.0))
+                hit = use & (y[:, 0] * base > 1.0)
+                clamped = clamped + jnp.sum(hit if inside is None else hit & inside)
             if with_hist and name in hist_sources:
                 resp = timed[name].expected(Steps(pos, w, t - grid_t0[slot], use))
                 F = _cum_at(as_float(resp.cum[:, 0, :], dtype), as_float(resp.delay_edges, dtype),
@@ -599,7 +605,7 @@ def _kernel(et, SB, n_slots, chunk, interpolation, with_hist, hist_sources=TABLE
             k = idx - first[ri]
             frac = (k.astype(dtype) + 0.5) / jnp.maximum(nsub[ri], 1).astype(dtype)
             frac = jnp.where(valid, frac, 0.5)       # capacity padding: inside its row (finite, zero-weight)
-            z, t, keys, member = _substeps(rows, ri, frac, hL, bconst if soft else const, dtype, soft)
+            z, t, keys, member = _substeps(rows, ri, frac, hL, const if soft is None else bconst, dtype, soft)
             slot = rows["slot"][ri]
             base = rows["dev"][ri] * jnp.exp(-rows["mu"][ri] * z)
             if soft is not None:
@@ -608,7 +614,8 @@ def _kernel(et, SB, n_slots, chunk, interpolation, with_hist, hist_sources=TABLE
                 for a in ("x", "y", "z", "r") if "r" in edges else ("x", "y", "z"):
                     keys[a] = jnp.clip(keys[a], edges[a][0], edges[a][-1])
                 for i, name in enumerate(TABLES):
-                    carry = add(carry, i, name, keys, valid, eN[ri, i] * base * member[name], t, slot, base)
+                    carry = add(carry, i, name, keys, valid, eN[ri, i] * base * member[name], t, slot, base,
+                                member[name] > 0.5)   # clamped: points inside the source's region
                 return carry, None
             for i, name in enumerate(TABLES):
                 carry = add(carry, i, name, keys, valid & member[name], eN[ri, i] * base, t, slot, base)
@@ -700,8 +707,9 @@ def expected_arrivals(et, rows, n_slots, *, t_ref=None, grid=None, interpolation
     substeps themselves on rows of ~10 (short simulation steps), so a caller that needs no position derivatives should
     turn it off. ``boundary="soft"``: no crossing points; each substep weighs by a smooth membership instead
     (:func:`_soft_members`: logistic functions of the signed distances to the strip's faces, rounded corners, holes,
-    ends and fibres over ``soft_width`` mm), so values and their derivatives of every order are smooth in the segment
-    (the tables' multilinear kinks aside): the boundaries blurred over a few ``soft_width``, a different model from
+    ends and fibres over ``soft_width`` mm), so values and their first derivatives are continuous in the segment (the
+    tables' multilinear kinks, the keys held at the tables' edges outside the strip and the small kinks noted at
+    :func:`_soft_members` aside): the boundaries blurred over a few ``soft_width``, a different model from
     the substep sum's (no first-order shift of a plane boundary; curved ones by about ``soft_width^2 / radius``). The
     rows must then reach a few ``soft_width`` past the strip (a segment cut at a face loses the outer half of its
     edge, and its cut point carries no term), and ``soft_width`` should be at least a substep (0.1 mm), so that the
@@ -748,8 +756,8 @@ def expected_arrivals(et, rows, n_slots, *, t_ref=None, grid=None, interpolation
     else:
         (g0, ge), with_hist = grid, True
     if boundary == "soft":
-        if not soft_width > 0:
-            raise ValueError("soft_width must be positive")
+        if not (soft_width > 0 and math.isfinite(soft_width)):
+            raise ValueError("soft_width must be positive and finite")
         mode = ("soft", float(soft_width))
     else:
         mode = "fractional" if boundary == "fractional" else bool(boundary)
