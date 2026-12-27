@@ -3,6 +3,8 @@ the photoelectron counts drawn for the nonzero rates only; overflow beyond the c
 the dense draw of an element depends on the others are refused."""
 from __future__ import annotations
 
+import os
+
 import numpy as np
 import pytest
 
@@ -15,6 +17,17 @@ from scintfibrefastsim.backends import nova_apd  # noqa: E402
 DTYPES = ("float32", "float64")
 SUPPORTED = DJ.live_poisson_supported()
 needs = pytest.mark.skipif(not SUPPORTED, reason=f"live_poisson not exact in jax {jax.__version__}")
+
+
+def _version(v):
+    return tuple(int(x) for x in v.split(".")[:3] if x.isdigit())
+
+
+def test_live_poisson_is_supported_where_it_should_be():
+    """On jax 0.12.1 or later (or where CI asks for it) the equality tests must run, not skip: a JAX change that breaks
+    the entry point or the self-check fails here."""
+    if os.environ.get("SFF_REQUIRE_LIVE_POISSON") or _version(jax.__version__) >= (0, 12, 1):
+        assert SUPPORTED, f"live_poisson_supported() is False in jax {jax.__version__}"
 
 
 def rates(seed, shape, lit=0.08):
@@ -55,6 +68,16 @@ def test_live_poisson_under_vmap_and_jit_is_the_dense_draw(dtype):
 
 
 @needs
+def test_live_poisson_odd_rates_are_the_dense_draw():
+    """NaN, inf and negative rates are live (the dense draw gives them -1); -0.0 is 0 in both."""
+    lam = jnp.asarray([np.nan, 0.0, np.inf, -0.0, -3.0, 4.0, 15.0], jnp.float32)
+    key = jax.random.key(8)
+    got, over = DJ.live_poisson(key, lam, 8)
+    assert int(over) == 0
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(jax.random.poisson(key, lam)))
+
+
+@needs
 def test_live_poisson_reports_the_rates_beyond_the_capacity():
     lam = jnp.asarray(rates(2, (500,)), jnp.float64)
     lit = np.flatnonzero(np.asarray(lam))
@@ -74,6 +97,8 @@ def test_live_poisson_refusals():
             DJ.live_poisson(jax.random.key(0), lam, bad)
     with pytest.raises(ValueError, match="threefry2x32"):
         DJ.live_poisson(jax.random.key(0, impl="rbg"), lam, 64)
+    with pytest.raises(ValueError, match="one key"):
+        DJ.live_poisson(jax.random.split(jax.random.key(0), 2), lam, 64)
     if not SUPPORTED:
         with pytest.raises(RuntimeError, match="does not reproduce"):
             DJ.live_poisson(jax.random.key(0), lam, 64)

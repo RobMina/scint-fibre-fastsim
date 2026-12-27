@@ -112,6 +112,27 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: python -m pytest -q -rfE --tb=short --durations=15 tests/test_expected_soft.py
 
+  # draws_jax.live_poisson needs jax >= 0.12.1 (Python >= 3.12), which the legs above do not install: its equality
+  # tests run here, and SFF_REQUIRE_LIVE_POISSON makes them fail instead of skipping if this jax stops supporting it.
+  pytest-live-poisson:
+    name: pytest live Poisson (Python 3.12, latest jax)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          python -m pip install -e '.[test]'
+          python -c "import jax; print(jax.__version__)"
+      - name: Test
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          SFF_REQUIRE_LIVE_POISSON: "1"
+        run: python -m pytest -q -rfE --tb=short --durations=15 tests/test_live_poisson.py tests/test_nova_apd.py
+
   citation:
     name: citation metadata (CITATION.cff, .zenodo.json)
     runs-on: ubuntu-24.04
