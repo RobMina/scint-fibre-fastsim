@@ -139,3 +139,61 @@ def test_device_table_refuses_fibre_decay():
     from scintfibrefastsim.response import arrivals_jax as AJ
     with pytest.raises(NotImplementedError):
         AJ.DeviceTable(_table(np.random.default_rng(0), decay=7.0))
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_substep_stride_keeps_photon_totals_and_the_law(dtype):
+    """DeviceTable(stride=M): kernel A takes M substeps as one at the group centre with M times the photon numbers
+    (the last group the remainder), so each row's photon total is kept; arrival counts and the mean delay agree with
+    the exact loop within statistics; stride 1 is the exact loop (the same photons as the default table)."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from scintfibrefastsim.response import arrivals_jax as AJ
+    rng = np.random.default_rng(7)
+    L, rows = _table(rng), _rows(rng)
+    exact = AJ.substep_photons(AJ.DeviceTable(L, dtype), rows, jax.random.PRNGKey(2))
+    one = AJ.substep_photons(AJ.DeviceTable(L, dtype, stride=1), rows, jax.random.PRNGKey(2))
+    assert all(np.array_equal(a, b) for a, b in zip(exact, one))
+    s1, _, t1 = exact
+    d1 = t1 - rows["t0"][s1]
+    for M in (4, 10):
+        dt = AJ.DeviceTable(L, dtype, stride=M)
+        nk = AJ.kernel_substeps(rows["nsub"], M)
+        assert np.array_equal(nk, -(-rows["nsub"] // M))
+        R = len(rows["nsub"])
+        chunk = AJ.pad_rows(rows, 0, R, AJ.bucket(R), dtype)
+        ones = jnp.ones_like(dt.prob)        # probability 1: arrivals = photon numbers of the in-bin substeps
+
+        def kernel(stride, n_k):
+            kw = {} if stride == 1 else {"stride": stride}
+            narr, _, t, ri = AJ.kernel_a(chunk, jax.random.PRNGKey(0), dt.edges, ones, AJ.bucket(int(n_k.sum())),
+                                         dt.nb, dt.const, dt.offsets, dt.order, dtype=dtype, **kw)
+            m = int(n_k.sum())
+            return np.asarray(narr)[:m], np.asarray(t)[:m], np.asarray(ri)[:m]
+        narr, t, ri = kernel(M, nk)
+        assert np.array_equal(np.bincount(ri, minlength=R), nk)
+        assert np.all((t >= rows["t0"][ri] - 1e-3) & (t <= rows["t1"][ri] + 1e-3))   # group centres in the step
+        fine_narr, _, fine_ri = kernel(1, rows["nsub"])
+        n_fine = fine_narr.sum(0)
+        n_coarse = narr.sum(0)
+        # exact per row where every substep is in a bin (probability 1): the groups, the last one the remainder,
+        # carry exactly the row's photon total
+        row_fine = np.bincount(fine_ri, fine_narr[:, 0], minlength=R)
+        inside = row_fine == rows["n_scint"] * rows["nsub"]
+        assert np.any(inside & (rows["n_scint"] > 0) & (rows["nsub"] % M != 0)), M   # partial last groups checked
+        np.testing.assert_array_equal(np.bincount(ri, narr[:, 0], minlength=R)[inside], row_fine[inside])
+        assert n_fine[0] > 0
+        assert np.all(np.abs(n_coarse / np.maximum(n_fine, 1) - 1) < 0.05), (M, n_coarse, n_fine)
+        got = np.bincount(ri, narr[:, 0], minlength=R)
+        assert np.all(got <= rows["n_scint"] * rows["nsub"])          # never above a row's photon total
+        s2, c2, t2 = AJ.substep_photons(dt, rows, jax.random.PRNGKey(3))
+        assert np.array_equal(c2, rows["chan"][s2])
+        assert abs(len(t2) / len(t1) - 1) < 0.05 + 5 * np.sqrt(2 / len(t1))   # quantised emission points
+        d2 = t2 - rows["t0"][s2]
+        assert abs(d1.mean() - d2.mean()) < 0.05 * d1.mean() + 5 * np.sqrt(d1.var() / len(d1) + d2.var() / len(d2))
+        fused = AJ.device_photons(dt, rows, jax.random.PRNGKey(5))
+        assert not bool(fused["overflow"])
+        assert abs(int(np.asarray(fused["valid"]).sum()) / len(t1) - 1) < 0.05 + 5 * np.sqrt(2 / len(t1))
+    for bad in (0, 2.5, True):
+        with pytest.raises(ValueError, match="stride"):
+            AJ.DeviceTable(L, dtype, stride=bad)
