@@ -39,10 +39,14 @@ tangents it holds the boundary (Leibniz) term of every crossing of the segment w
 (the strip faces, the fibre holes, the rounded corners, the fibre discs, the strip ends), solved analytically and read
 from the tables at the crossing. It enters through zero-weight points, so the values are the substep sum, unchanged
 (``boundary=False`` drops it: the substeps' membership alone, whose derivative misses the light gained or lost when
-the segment moves across the strip). Not modelled, so documented differences to the
-sampled chain: the ``min(1, ...)`` clamp of the arrival probability (``clamped`` counts substeps where
-``prob x dev x exp(-mu z)`` exceeds 1, where the two differ), the sensor stage's window cut on arrival times, and fibre
-emission delays (tables with a nonzero fibre decay time are refused, as by ``arrivals_jax``).
+the segment moves across the strip). With ``boundary="fractional"`` those points also carry a value: each substep
+counts the fraction of its interval inside the region instead of its midpoint's membership (section comment above
+``_boundaries``), so the values are continuous in the segment ends and their derivative is the same boundary term (the
+values then differ from the sampled chain's substep sum by that quadrature, at most half a substep per crossing). Not
+modelled, so documented differences to the sampled chain: the ``min(1, ...)`` clamp of the arrival probability
+(``clamped`` counts substeps where ``prob x dev x exp(-mu z)`` exceeds 1, where the two differ), the sensor stage's
+window cut on arrival times, and fibre emission delays (tables with a nonzero fibre decay time are refused, as by
+``arrivals_jax``).
 
 Rows (``R``, padded rows have ``nsub = 0``): ``s``, ``d`` [R, 3] segment start and extent in the sensor's table frame;
 ``t0``, ``t1`` times at the ends; ``beta``, ``theta`` (fibre-Cerenkov keys); ``dev``; ``mu``; ``kdel`` (optional,
@@ -72,6 +76,7 @@ from .arrivals import ORDER, STRIP_CONSTANTS, TABLES, strip_constants  # noqa: F
 jax.config.update("jax_enable_x64", True)
 
 INTERPOLATIONS = ("nearest", "linear")
+BOUNDARIES = (True, False, "fractional")
 POISSON_MAX_AVG = 10.0      # the sampled chain draws Poisson at or below this mean, Gauss above (draw_counts)
 POISSON_TERMS = 64          # P(N >= 64 | avg <= 10) < 1e-27
 GAUSS_WINDOW = 64           # half-integer thresholds summed exactly around the mean of N / nsub
@@ -282,6 +287,22 @@ def _substeps(rows, ri, frac, hL, const, dtype):
 # eps |X| / dist in it, so a crossing within ~sqrt(eps) of tangency (in cosine) can appear, vanish or carry a
 # different term than in float64. The derivatives are first order only: the crossing point and |dphi/du| are stop-gradient, so second
 # derivatives in the segment ends (Hessians, Newton steps) miss their variation.
+#
+# Fractional membership (``boundary="fractional"``). The substep sum is a step function of the segment ends: a substep
+# counts in full or not at all as a crossing passes its midpoint, while the tangent above is the continuous model's.
+# A minimiser that tests its steps on the value (a line search, a damped Newton step) then sees a function whose
+# small-scale changes disagree with its gradient. The fractional mode counts each substep by the fraction of its
+# interval [m - 1/2, m + 1/2] / nsub inside the region. The membership changes only at crossings, so that fraction is
+# the midpoint's membership plus, per crossing in the interval, ``c = 1/2 + s x - [s x >= 0]`` (x the crossing's
+# offset from the midpoint in substeps, s = +1 leaving the region, -1 entering; [s x >= 0] takes a crossing on the
+# midpoint as the closed region does). The crossing points carry ``c`` (stop-gradient) plus ``bterm``: the value is the
+# fraction sum, continuous (c is 0 at the interval's edges and jumps by 1 where the midpoint's membership flips), and
+# its tangent is the boundary term above plus c times the derivative of the table read at the crossing (the
+# derivative of the fraction sum). s comes from the root's geometry (a plane's side, a conic root's order), not from
+# a derivative at the rounded root, which near tangency can vanish or flip. A crossing point reads the table at the
+# crossing, not at the midpoint (a quadrature difference of order the table's slope over a substep). Where a crossing
+# lies within rounding of a midpoint, [s x >= 0] and the midpoint test of the substep chain can disagree: a spike of
+# one substep's light over a window of order eps of a substep.
 
 _CORNERS = ((1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0))
 EDGE_TOL_MM = 1e-3          # a crossing within this of a table's outer edge (rounding) is read at that edge
@@ -293,18 +314,21 @@ def _centres(fsep):
 
 
 def _plane_root(s0, d0, axis, sig, h):
-    """(u where sig x p[axis] = h, whether the segment is not parallel to the plane, |dphi/du|)."""
+    """(u where sig x p[axis] = h, whether the segment is not parallel to the plane, |dphi/du|, sign of dphi/du)
+    for phi = sig x p[axis] - h."""
     da = sig * d0[:, axis]
     ok = da != 0
-    return [(jnp.where(ok, (h - sig * s0[:, axis]) / jnp.where(ok, da, 1.0), -1.0), ok, jnp.abs(da))]
+    return [(jnp.where(ok, (h - sig * s0[:, axis]) / jnp.where(ok, da, 1.0), -1.0), ok, jnp.abs(da),
+             jnp.where(da > 0, 1.0, -1.0))]
 
 
 def _conic_roots(s0, d0, y0, a, b):
-    """The two u where (x / a)^2 + ((y - y0) / b)^2 = 1, each with its existence and |dphi/du| for
-    phi = +-((x / a)^2 + ((y - y0) / b)^2 - 1). Solved about the point of closest approach to the centre (in the scaled
-    frame): u = u_c +- sqrt(g) / A with g = A - (X x D)^2 (Lagrange identity), |dphi/du| = 2 sqrt(g). The cross
-    product is formed directly, so near tangency g keeps a relative error of about eps |X| / dist instead of the
-    eps |X|^2 of B^2 - 4AC."""
+    """The two u where (x / a)^2 + ((y - y0) / b)^2 = 1, each with its existence, |dphi/du| for
+    phi = +-((x / a)^2 + ((y - y0) / b)^2 - 1) and the sign of dphi/du for the + sign (-1 at the first root, where the
+    segment enters the ellipse, +1 at the second: from the roots' order, which rounding cannot swap near tangency).
+    Solved about the point of closest approach to the centre (in the scaled frame): u = u_c +- sqrt(g) / A with
+    g = A - (X x D)^2 (Lagrange identity), |dphi/du| = 2 sqrt(g). The cross product is formed directly, so near
+    tangency g keeps a relative error of about eps |X| / dist instead of the eps |X|^2 of B^2 - 4AC."""
     X, Y = s0[:, 0] / a, (s0[:, 1] - y0) / b
     DX, DY = d0[:, 0] / a, d0[:, 1] / b
     A = DX * DX + DY * DY
@@ -317,14 +341,15 @@ def _conic_roots(s0, d0, y0, a, b):
     sg = jnp.sqrt(jnp.where(ok, g, 1.0))
     hh = sg / Ai
     pu = 2.0 * sg
-    return [(jnp.where(ok, uc - hh, -1.0), ok, pu), (jnp.where(ok, uc + hh, -1.0), ok, pu)]
+    return [(jnp.where(ok, uc - hh, -1.0), ok, pu, -1.0), (jnp.where(ok, uc + hh, -1.0), ok, pu, 1.0)]
 
 
-def _boundaries(rows, const, dtype):
+def _boundaries(rows, const, dtype, fractional=False):
     """Per row, the crossings of its segment with the boundary of each source region, in two groups:
     ``"scint"`` (scintillation and scintillator Cerenkov: the rounded rectangle minus the holes, inside the length)
     and ``"ckfiber"`` (inside a fibre disc, inside the length, not in the scintillator). Per group: ``u`` [R, B] the
-    crossing parameters, ``valid`` [R, B], ``bterm`` [R, B] (value 0, tangent the Leibniz factor; section comment)
+    crossing parameters, ``valid`` [R, B], ``bterm`` [R, B] (value 0, or with ``fractional`` the substep fraction
+    correction; tangent the Leibniz factor; section comment)
     and for ``"ckfiber"`` ``yc`` [B] the centre of the fibre whose keys a crossing reads. The fibre discs are assumed to lie inside their
     holes (as in every table built by ``core``). Invalid candidates carry u = 1/2 (inside the segment), so nothing
     downstream is evaluated far outside it (a masked exp(-mu z) would overflow and poison reverse mode)."""
@@ -349,10 +374,11 @@ def _boundaries(rows, const, dtype):
         return parts
 
     def finish(cands, others):
-        """cands: (name, roots, phi(P), surface condition(P0) or None) -> u, valid, bterm [R, B]."""
+        """cands: (name, roots, phi(P), surface condition(P0) or None) -> u, valid, bterm [R, B]; each root carries
+        the sign of dphi/du (s: +1 leaving the region phi <= 0)."""
         us, vs, bs = [], [], []
         for name, roots, phi, cond in cands:
-            for u0, ok, pu in roots:
+            for u0, ok, pu, sdir in roots:
                 inside = live & ok & (u0 >= -utol) & (u0 <= 1 + utol)
                 ui = jnp.where(inside, u0, 0.5)
                 p0 = s0 + d0 * ui[:, None]
@@ -368,6 +394,15 @@ def _boundaries(rows, const, dtype):
                 b = -nsub.astype(dtype) * (f - jax.lax.stop_gradient(f)) / jnp.where(v, pu, 1.0)
                 # on a segment end (a segment clipped to the strip): half, the symmetric derivative of the kink
                 b = b * jnp.where((uv <= utol) | (uv >= 1 - utol), 0.5, 1.0)
+                if fractional:
+                    # the fraction of the crossing's substep interval inside the region, less its midpoint's
+                    # membership (section comment); a crossing within utol outside the segment counts at its end
+                    sb = jnp.asarray(sdir, dtype) * jnp.ones_like(uv)
+                    ns = nsub.astype(dtype)
+                    uc = jnp.clip(uv, 0.0, 1.0)
+                    k = jnp.clip(jnp.floor(uc * ns), 0.0, jnp.maximum(ns - 1.0, 0.0))
+                    sx = sb * (uc * ns - (k + 0.5))
+                    b = b + jax.lax.stop_gradient(0.5 + sx - (sx >= 0).astype(dtype))
                 us.append(uv)
                 vs.append(v)
                 bs.append(jnp.where(v, b, 0.0))
@@ -378,7 +413,7 @@ def _boundaries(rows, const, dtype):
     cand = [(n, _plane_root(s0, d0, ax, sg, h), (lambda P, ax=ax, sg=sg, h=h: sg * P[:, ax] - h), None)
             for n, ax, sg, h in planes]
     for j, c in enumerate(cs if hrx > 0 and hry > 0 else ()):     # the holes: scintillator outside, phi = 1 - ellipse
-        cand.append((f"h{j}", _conic_roots(s0, d0, c, hrx, hry),
+        cand.append((f"h{j}", [(u, ok, pu, -sd) for u, ok, pu, sd in _conic_roots(s0, d0, c, hrx, hry)],
                      lambda P, c=c: 1.0 - (P[:, 0] / hrx) ** 2 - ((P[:, 1] - c) / hry) ** 2,
                      lambda x, y, z, c=c: c * y >= 0))
     if crad > 0:                        # the rounded corners: inside the arc within the corner square
@@ -530,8 +565,9 @@ def _kernel(et, SB, n_slots, chunk, interpolation, with_hist, hist_sources=TABLE
         carry, _ = jax.lax.scan(body, init, jnp.arange(nchunks))
 
         if boundary:
-            # one zero-weight point per crossing of a region boundary, carrying the Leibniz term in its tangent
-            groups = _boundaries(rows, et.boundary_const, dtype)
+            # one point per crossing of a region boundary, carrying the Leibniz term in its tangent (zero weight, or
+            # with "fractional" the substep fraction correction)
+            groups = _boundaries(rows, et.boundary_const, dtype, fractional=boundary == "fractional")
             for group, (U, V, BT, YC) in groups.items():
                 srcs = ("scint", "ckscint") if group == "scint" else ("ckfiber",)
                 B = U.shape[1]
@@ -602,8 +638,12 @@ def expected_arrivals(et, rows, n_slots, *, t_ref=None, grid=None, interpolation
     ``jax.jit``/``jax.grad`` with concrete ``nsub`` and ``slot`` and a given ``SB``). ``boundary`` (default True):
     the boundary term of the derivatives in the segment ends (module docstring); it adds ``6 + 2 x holes + 8``
     (rounded corners) scintillator and ``2 + 2 x fibres`` fibre crossing points per row (zero weight, no change to the
-    values). Their cost is per row: about 6 % on rows of a few hundred substeps, more than the substeps themselves on
-    rows of ~10 (short simulation steps), so a caller that needs no position derivatives should turn it off.
+    values). ``boundary="fractional"``: the same points and derivatives, and each substep counts the fraction of its
+    interval inside the region (section comment above ``_boundaries``), so the values are continuous in the segment
+    ends, as a minimiser that tests its steps on the value needs; they differ from the sampled chain's substep sum
+    (True, False) by that quadrature. Their cost is per row: about 6 % on rows of a few hundred substeps, more than the
+    substeps themselves on rows of ~10 (short simulation steps), so a caller that needs no position derivatives should
+    turn it off.
     It requires table edges that cover the strip (|x| to the face, y across the width, z over the length;
     ``ExpectedTable.edge_gaps`` lists any shortfall), as every table built by ``core`` does. A fibre radius axis that
     ends inside the fibre (at the core) is allowed: the fibre light ends at that edge, and so does its boundary term.
@@ -618,6 +658,10 @@ def expected_arrivals(et, rows, n_slots, *, t_ref=None, grid=None, interpolation
     """
     if interpolation not in INTERPOLATIONS:
         raise ValueError(f"interpolation must be one of {INTERPOLATIONS}")
+    if boundary is None:                # the earlier bool(boundary) reading of None
+        boundary = False
+    if boundary not in BOUNDARIES:
+        raise ValueError(f"boundary must be one of {BOUNDARIES}, not {boundary!r}")
     missing = {"s", "d", "t0", "t1", "beta", "theta", "dev", "avg", "nsub", "slot"} - set(rows)
     if missing:
         raise ValueError(f"rows lack {sorted(missing)}")
@@ -641,7 +685,8 @@ def expected_arrivals(et, rows, n_slots, *, t_ref=None, grid=None, interpolation
         g0, ge, with_hist = jnp.zeros(n_slots, dtype), jnp.zeros(2, dtype), False
     else:
         (g0, ge), with_hist = grid, True
-    fn = _kernel(et, SB, int(n_slots), int(chunk), interpolation, with_hist, tuple(hist_sources), bool(boundary))
+    mode = "fractional" if boundary == "fractional" else bool(boundary)
+    fn = _kernel(et, SB, int(n_slots), int(chunk), interpolation, with_hist, tuple(hist_sources), mode)
     counts, tsum, hist, clamped, by_src = fn(r, t_ref, g0, ge, et.arrays if arrays is None else arrays)
     t_ref = jnp.asarray(t_ref)          # mean time in t_ref's precision (relative part in dtype)
     mt = t_ref + jnp.where(counts > 0, tsum / jnp.where(counts > 0, counts, 1.0), 0.0).astype(t_ref.dtype)
