@@ -37,15 +37,20 @@ def rows_across(axis, offsets, z=(-300.0, 250.0)):
             "dev": np.ones(n), "mu": np.full(n, 2e-4), "avg": np.tile(AVG, (n, 1)), "slot": np.arange(n)}
 
 
-def light(et, rows, nsub, boundary, w=EJ.SOFT_WIDTH_MM, shift=None):
+def norm_of(rows, nsub):
+    """E[photons per substep] x nsub of the scintillation [R] (host values: outside any trace)."""
+    return np.asarray(EJ.expected_per_substep(jnp.asarray(rows["avg"][:, 0], jnp.float64), nsub)) * nsub
+
+
+def light(et, rows, nsub, boundary, w=EJ.SOFT_WIDTH_MM, shift=None, norm=None):
     """Scintillation per photon [R] (counts over E[photons per substep] x nsub), so substep counts compare; ``shift``
-    [3] moves every row's start."""
+    [3] moves every row's start; ``norm``: :func:`norm_of` (computed here by default, so pass it under jit)."""
     s = jnp.asarray(rows["s"], et.dtype)
     if shift is not None:
         s = s + shift
     o = EJ.expected_arrivals(et, dict(rows, s=s, nsub=nsub), len(nsub), chunk=1 << 12,
                              SB=EJ.capacity(nsub, 1 << 12), boundary=boundary, soft_width=w)
-    norm = np.asarray(EJ.expected_per_substep(jnp.asarray(rows["avg"][:, 0], jnp.float64), nsub)) * nsub
+    norm = norm_of(rows, nsub) if norm is None else norm
     return o["source_counts"][0] / jnp.asarray(norm, o["source_counts"].dtype)
 
 
@@ -57,14 +62,16 @@ def reference(rows):
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_soft_light_tends_to_the_hard_models_as_the_width_shrinks(dtype):
     # across the width through both holes, beside them, and through the corner arcs: the blur of curved boundaries
-    # falls with the width (about w^2 / radius per crossing; more near tangency)
-    rows = rows_across("y", [0.0, 1.2, 1.9, 3.0, 8.5, 9.3])
+    # falls with the width (about w^2 per crossing: the curvature of the boundary and, for the holes, of the
+    # approximate distance (F - 1) / |grad F| along the row). Not a row along a face within a few widths of it: its
+    # whole length sits in the soft edge (0.34 mm inside the face at w = 0.15 mm loses 9 % of the light)
+    rows = rows_across("y", [0.0, 1.2, 1.9, 3.0, 8.5])
     ref = reference(rows)
     nsub = nsub_of(rows)
     unit = ref / nsub                                       # one substep's light per photon
     et = tables(2)[1][dtype]
     err = {w: np.abs(np.asarray(light(et, rows, nsub, "soft", w), np.float64) - ref) / unit for w in (0.3, 0.15)}
-    assert err[0.15].mean() < 0.75 * err[0.3].mean() and err[0.15].max() < 3.0, (dtype, err)
+    assert err[0.15].mean() < 0.5 * err[0.3].mean() and err[0.15].mean() < 2.0, (dtype, err)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -88,10 +95,11 @@ def test_soft_derivatives_follow_differences_through_tangency(dtype):
     rows = rows_across("x", y0 + np.linspace(-0.3, 0.3, 13), z=(100.0,))
     nsub = nsub_of(rows)
     e = jnp.asarray([0.0, 1.0, 0.0])
+    norm = norm_of(rows, nsub)
 
     def jv(dt):
         et = tables(2)[1][dt]
-        f = jax.jit(lambda a: light(et, rows, nsub, "soft", shift=a * e.astype(et.dtype)))
+        f = jax.jit(lambda a: light(et, rows, nsub, "soft", shift=a * e.astype(et.dtype), norm=norm))
         return f, np.asarray(jax.jvp(f, (jnp.zeros((), et.dtype),), (jnp.ones((), et.dtype),))[1], np.float64)
 
     f64, d64 = jv("float64")
