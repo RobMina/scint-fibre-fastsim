@@ -447,7 +447,8 @@ def test_untrusted_record_keeps_weight_one(dtype):
     A["E"][i, last] = e[j]
     A["lco"][i, last] = 5000.0 * v[j]
     bad = replace(rec, arrays=A)
-    assert bad.optical_depth()[i] == pytest.approx(5000.0, rel=1e-3)
+    rest = rec.optical_depth()[i]                      # bounds the record's other stages
+    assert 5000.0 <= bad.optical_depth()[i] < 5000.0 + rest + 5.0
     d, d_raw = bad.device(), bad.device(max_depth=np.inf)
     th0 = RW.generating_params(d)
     th = dict(th0, y11_short_scale=1.5 * th0["y11_short_scale"])

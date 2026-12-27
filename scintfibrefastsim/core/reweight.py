@@ -50,8 +50,9 @@ Arrival times, two ways:
 
 Untrusted records: a record whose path has optical depth above ``max_depth`` at theta0 (sum over its stages of L /
 lambda for every absorber; default 50, survival below e^-50) is a path the density says cannot occur, so its density
-is not trusted. Its weight is held at 1 at every theta (it keeps its theta0 contribution and gets no gradient), so one
-such record cannot overflow a table. ``PathRecord.optical_depth`` gives the depths; ``expected`` reports the count
+is not trusted. Its importance weight is held at 1 at every theta (it keeps its theta0 contribution and its weight gets
+no gradient; in ``arrival_density`` its delays still follow the time parameters), so one such record cannot overflow a
+table. A NaN depth is not trusted either. ``PathRecord.optical_depth`` gives the depths; ``expected`` reports the count
 (``untrusted``).
 
 The effective sample size (Kish: (sum w)^2 / sum w^2) says how far from theta0 the estimate stays useful; regenerate
@@ -65,6 +66,7 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 
+from .optics import G4Vector
 from .transport import K_POPOP, K_PSPPO, K_Y11, NE, NT, REC_PHOTON, REC_STAGE, g4_value
 
 WEIGHT_PARAMS = ("abs_psppo_scale", "abs_popop_scale", "y11_scale", "y11_short_scale", "tio2_scale", "refl_reflector",
@@ -177,26 +179,32 @@ class PathRecord:
             tables = {k: (z[f"tab_{k}_0"], z[f"tab_{k}_1"]) for k in TABLES}
             return cls(bins=z["bins"], gen=z["gen"], arrays=arrays, tables=tables, **meta)
 
-    def optical_depth(self):
+    def optical_depth(self, chunk=1 << 20):
         """Per record, the optical depth of its path at theta0: sum over stages of L / lambda0 of each absorber
-        (PS+PPO and POPOP over the scintillator path, Y11 over the fiber-core path), in float64. Absorbers whose
-        lambda0 is 0 at the stage energy are left out (as in the density)."""
+        (PS+PPO and POPOP over the scintillator path, Y11 over the fiber-core path), in float64, with the
+        transport's table lookup (G4PhysicsVector::Value). Absorbers whose lambda0 is 0 at the stage energy are left
+        out, as in the density. Computed ``chunk`` records at a time."""
         A = self.arrays
-        nst = A["nst"].astype(np.int64)
-        S = A["E"].shape[1]
-        valid = np.arange(S)[None, :] < nst[:, None]
-        E = A["E"].astype(np.float64)
 
-        def lam(k):
-            e, v = self.tables[k]
-            return np.interp(E, np.asarray(e, np.float64), np.asarray(v, np.float64))
+        def lam(k, E):                                   # the generating table as stored (no re-insertion)
+            vec = G4Vector.__new__(G4Vector)
+            vec.e, vec.v = (np.asarray(x, np.float64) for x in self.tables[k])
+            return vec.value(E)
 
-        def term(L, lm):
+        def term(L, lm, valid):
             ok = valid & (lm > 0)
             return np.where(ok, L.astype(np.float64) / np.where(ok, lm, 1), 0)
 
-        return np.sum(term(A["lsc"], lam("abs_psppo")) + term(A["lsc"], lam("abs_popop")) +
-                      term(A["lco"], lam("abs_y11")), 1)
+        out = np.zeros(self.n, np.float64)
+        S = A["E"].shape[1]
+        for a in range(0, self.n, chunk):
+            b = min(a + chunk, self.n)
+            E = A["E"][a:b].astype(np.float64)
+            valid = np.arange(S)[None, :] < A["nst"][a:b, None]
+            lsc, lco = A["lsc"][a:b], A["lco"][a:b]
+            out[a:b] = np.sum(term(lsc, lam("abs_psppo", E), valid) + term(lsc, lam("abs_popop", E), valid) +
+                              term(lco, lam("abs_y11", E), valid), 1)
+        return out
 
     def device(self, dtype=None, max_depth=50.0):
         """The record on the device (a pytree, to pass to jitted functions), in ``dtype`` (default: the run's).
@@ -258,7 +266,7 @@ class DeviceRecord:
         tr = jnp.asarray(A["t"])
         a["tns"] = jnp.maximum(jnp.floor(tr + jnp.asarray(0.5, tr.dtype)), 0).astype(jnp.int32)
         a["transit"] = a["t"] - a["rise"] - jnp.sum(jnp.where(a["valid"], a["dly"], 0), 1)
-        a["trusted"] = jnp.asarray(rec.optical_depth() <= max_depth) if rec.n else jnp.zeros(0, bool)
+        a["trusted"] = jnp.asarray(rec.optical_depth() <= max_depth)      # a NaN depth is not trusted
         tab = {}
         for k in TABLES:
             e, v = rec.tables[k]
@@ -385,7 +393,7 @@ def expected(drec, params, time=True):
     g = jnp.where(drec.gen > 0, drec.gen, 1)
     return dict(nall=nall, hta=hta.reshape(nb, NT), hea=hea.reshape(nb, NE), pe=nall / g, pe_var=w2 / (g * g),
                 ess=effective_sample_size(w), ess_bin=jnp.where(w2 > 0, nall * nall / jnp.where(w2 > 0, w2, 1), 0),
-                ess_time=effective_sample_size(wt), untrusted=jnp.sum(~a["trusted"]))
+                ess_time=effective_sample_size(wt), untrusted=jnp.sum(~a["trusted"]).astype(w.dtype))
 
 
 # ------------------------------------------------------------------------------------- analytic delay kernel
