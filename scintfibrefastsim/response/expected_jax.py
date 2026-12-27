@@ -297,8 +297,12 @@ def _substeps(rows, ri, frac, hL, const, dtype):
 # offset from the midpoint in substeps, s = +1 leaving the region, -1 entering; [s x >= 0] takes a crossing on the
 # midpoint as the closed region does). The crossing points carry ``c`` (stop-gradient) plus ``bterm``: the value is the
 # fraction sum, continuous (c is 0 at the interval's edges and jumps by 1 where the midpoint's membership flips), and
-# its tangent is the boundary term above, unchanged. A crossing point reads the table at the crossing, not at the
-# midpoint (a quadrature difference of order the table's slope over a substep).
+# its tangent is the boundary term above plus c times the derivative of the table read at the crossing (the
+# derivative of the fraction sum). s comes from the root's geometry (a plane's side, a conic root's order), not from
+# a derivative at the rounded root, which near tangency can vanish or flip. A crossing point reads the table at the
+# crossing, not at the midpoint (a quadrature difference of order the table's slope over a substep). Where a crossing
+# lies within rounding of a midpoint, [s x >= 0] and the midpoint test of the substep chain can disagree: a spike of
+# one substep's light over a window of order eps of a substep.
 
 _CORNERS = ((1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0))
 EDGE_TOL_MM = 1e-3          # a crossing within this of a table's outer edge (rounding) is read at that edge
@@ -310,18 +314,21 @@ def _centres(fsep):
 
 
 def _plane_root(s0, d0, axis, sig, h):
-    """(u where sig x p[axis] = h, whether the segment is not parallel to the plane, |dphi/du|)."""
+    """(u where sig x p[axis] = h, whether the segment is not parallel to the plane, |dphi/du|, sign of dphi/du)
+    for phi = sig x p[axis] - h."""
     da = sig * d0[:, axis]
     ok = da != 0
-    return [(jnp.where(ok, (h - sig * s0[:, axis]) / jnp.where(ok, da, 1.0), -1.0), ok, jnp.abs(da))]
+    return [(jnp.where(ok, (h - sig * s0[:, axis]) / jnp.where(ok, da, 1.0), -1.0), ok, jnp.abs(da),
+             jnp.where(da > 0, 1.0, -1.0))]
 
 
 def _conic_roots(s0, d0, y0, a, b):
-    """The two u where (x / a)^2 + ((y - y0) / b)^2 = 1, each with its existence and |dphi/du| for
-    phi = +-((x / a)^2 + ((y - y0) / b)^2 - 1). Solved about the point of closest approach to the centre (in the scaled
-    frame): u = u_c +- sqrt(g) / A with g = A - (X x D)^2 (Lagrange identity), |dphi/du| = 2 sqrt(g). The cross
-    product is formed directly, so near tangency g keeps a relative error of about eps |X| / dist instead of the
-    eps |X|^2 of B^2 - 4AC."""
+    """The two u where (x / a)^2 + ((y - y0) / b)^2 = 1, each with its existence, |dphi/du| for
+    phi = +-((x / a)^2 + ((y - y0) / b)^2 - 1) and the sign of dphi/du for the + sign (-1 at the first root, where the
+    segment enters the ellipse, +1 at the second: from the roots' order, which rounding cannot swap near tangency).
+    Solved about the point of closest approach to the centre (in the scaled frame): u = u_c +- sqrt(g) / A with
+    g = A - (X x D)^2 (Lagrange identity), |dphi/du| = 2 sqrt(g). The cross product is formed directly, so near
+    tangency g keeps a relative error of about eps |X| / dist instead of the eps |X|^2 of B^2 - 4AC."""
     X, Y = s0[:, 0] / a, (s0[:, 1] - y0) / b
     DX, DY = d0[:, 0] / a, d0[:, 1] / b
     A = DX * DX + DY * DY
@@ -334,7 +341,7 @@ def _conic_roots(s0, d0, y0, a, b):
     sg = jnp.sqrt(jnp.where(ok, g, 1.0))
     hh = sg / Ai
     pu = 2.0 * sg
-    return [(jnp.where(ok, uc - hh, -1.0), ok, pu), (jnp.where(ok, uc + hh, -1.0), ok, pu)]
+    return [(jnp.where(ok, uc - hh, -1.0), ok, pu, -1.0), (jnp.where(ok, uc + hh, -1.0), ok, pu, 1.0)]
 
 
 def _boundaries(rows, const, dtype, fractional=False):
@@ -367,10 +374,11 @@ def _boundaries(rows, const, dtype, fractional=False):
         return parts
 
     def finish(cands, others):
-        """cands: (name, roots, phi(P), surface condition(P0) or None) -> u, valid, bterm [R, B]."""
+        """cands: (name, roots, phi(P), surface condition(P0) or None) -> u, valid, bterm [R, B]; each root carries
+        the sign of dphi/du (s: +1 leaving the region phi <= 0)."""
         us, vs, bs = [], [], []
         for name, roots, phi, cond in cands:
-            for u0, ok, pu in roots:
+            for u0, ok, pu, sdir in roots:
                 inside = live & ok & (u0 >= -utol) & (u0 <= 1 + utol)
                 ui = jnp.where(inside, u0, 0.5)
                 p0 = s0 + d0 * ui[:, None]
@@ -388,12 +396,12 @@ def _boundaries(rows, const, dtype, fractional=False):
                 b = b * jnp.where((uv <= utol) | (uv >= 1 - utol), 0.5, 1.0)
                 if fractional:
                     # the fraction of the crossing's substep interval inside the region, less its midpoint's
-                    # membership (section comment): value only, the tangent stays the boundary term
-                    _, dfdu = jax.jvp(lambda w: phi(s0 + d0 * w[:, None]), (uv,), (jnp.ones_like(uv),))
-                    sb = jnp.where(dfdu > 0, 1.0, -1.0).astype(dtype)
+                    # membership (section comment); a crossing within utol outside the segment counts at its end
+                    sb = jnp.asarray(sdir, dtype) * jnp.ones_like(uv)
                     ns = nsub.astype(dtype)
-                    k = jnp.clip(jnp.floor(uv * ns), 0.0, jnp.maximum(ns - 1.0, 0.0))
-                    sx = sb * (uv * ns - (k + 0.5))
+                    uc = jnp.clip(uv, 0.0, 1.0)
+                    k = jnp.clip(jnp.floor(uc * ns), 0.0, jnp.maximum(ns - 1.0, 0.0))
+                    sx = sb * (uc * ns - (k + 0.5))
                     b = b + jax.lax.stop_gradient(0.5 + sx - (sx >= 0).astype(dtype))
                 us.append(uv)
                 vs.append(v)
@@ -405,7 +413,7 @@ def _boundaries(rows, const, dtype, fractional=False):
     cand = [(n, _plane_root(s0, d0, ax, sg, h), (lambda P, ax=ax, sg=sg, h=h: sg * P[:, ax] - h), None)
             for n, ax, sg, h in planes]
     for j, c in enumerate(cs if hrx > 0 and hry > 0 else ()):     # the holes: scintillator outside, phi = 1 - ellipse
-        cand.append((f"h{j}", _conic_roots(s0, d0, c, hrx, hry),
+        cand.append((f"h{j}", [(u, ok, pu, -sd) for u, ok, pu, sd in _conic_roots(s0, d0, c, hrx, hry)],
                      lambda P, c=c: 1.0 - (P[:, 0] / hrx) ** 2 - ((P[:, 1] - c) / hry) ** 2,
                      lambda x, y, z, c=c: c * y >= 0))
     if crad > 0:                        # the rounded corners: inside the arc within the corner square
@@ -650,6 +658,8 @@ def expected_arrivals(et, rows, n_slots, *, t_ref=None, grid=None, interpolation
     """
     if interpolation not in INTERPOLATIONS:
         raise ValueError(f"interpolation must be one of {INTERPOLATIONS}")
+    if boundary is None:                # the earlier bool(boundary) reading of None
+        boundary = False
     if boundary not in BOUNDARIES:
         raise ValueError(f"boundary must be one of {BOUNDARIES}, not {boundary!r}")
     missing = {"s", "d", "t0", "t1", "beta", "theta", "dev", "avg", "nsub", "slot"} - set(rows)

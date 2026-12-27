@@ -13,19 +13,26 @@ pytest.importorskip("hepsimlib.expected.table")
 import jax.numpy as jnp  # noqa: E402
 
 from scintfibrefastsim.response import expected_jax as EJ  # noqa: E402
-from test_expected_boundary import (CHUNK, DIRS, DTYPES, HT, REF_FACTOR, SUBSTEP_MM, AVG, case2,  # noqa: E402,F401
-                                    nsub_of, per_source, subset, tables)
+from test_expected_boundary import (AVG, CHUNK, DIRS, DTYPES, HT, N_PR, REF_FACTOR, SUBSTEP_MM,  # noqa: E402
+                                    ensembles, grazing_rows, nsub_of, per_source, subset, tables)
+
+
+@pytest.fixture(scope="module")
+def case2():
+    """Two-fibre rows and their ensembles (no reference derivatives: these tests need the rows only)."""
+    rows, ens, sign = ensembles(2, N_PR)
+    return None, rows, (ens, sign)
 
 
 def _scan(et, rows, nsub, boundary, shifts, direction="y"):
-    """Counts [len(shifts), R] and their derivative in a move of the segment start along ``direction``."""
+    """Light per source [len(shifts), 3, R] and its derivative in a move of the segment start along ``direction``."""
     e = jnp.asarray(DIRS[direction], et.dtype)
     s0 = jnp.asarray(rows["s"], et.dtype)
 
     def f(a):
         r = dict(rows, s=s0 + a * e, nsub=nsub)
         return EJ.expected_arrivals(et, r, len(nsub), chunk=CHUNK, SB=EJ.capacity(nsub, CHUNK),
-                                    boundary=boundary)["counts"]
+                                    boundary=boundary)["source_counts"]
 
     jvp = jax.jit(lambda a: jax.jvp(f, (a,), (jnp.ones((), et.dtype),)))
     out = [jvp(jnp.asarray(a, et.dtype)) for a in shifts]
@@ -33,29 +40,54 @@ def _scan(et, rows, nsub, boundary, shifts, direction="y"):
             np.stack([np.asarray(d, np.float64) for _, d in out]))
 
 
+# rows moved across their crossings: holes, corner arcs and the width planes along y (the width rows along their own
+# chords), the strip-end rows along z
+SCANS = [("y", ("holes", "corners", "width")), ("z", ("end",))]
+
+
 @pytest.mark.parametrize("dtype", DTYPES)
-def test_fractional_values_are_continuous_and_follow_their_derivative(case2, dtype):
-    # rows through the holes and the corner arcs, moved across them in steps of 1/40 substep over one and a half substeps: each
-    # step changes the fractional value by its derivative times the step (trapezoid), with no jump where a crossing
-    # passes a substep midpoint; the substep sum (boundary=True) jumps there by about one substep's light, which a
-    # minimiser testing its steps on the value cannot follow
-    L, rows, which = case2
-    keep = np.isin(which[0], ("holes", "corners"))
+@pytest.mark.parametrize("direction, groups", SCANS, ids=[d for d, _ in SCANS])
+def test_fractional_values_are_continuous_and_follow_their_derivative(case2, dtype, direction, groups):
+    # moved in steps of 1/40 substep over one substep: each step changes every source's fractional value by its
+    # derivative times the step (trapezoid), with no jump where a crossing passes a substep midpoint; the substep sum
+    # (boundary=True) jumps there by about one substep's light, which a minimiser testing its steps on the value cannot
+    # follow; both share the derivative at the start (up to the table read at the crossing times the fraction)
+    _, rows, which = case2
+    keep = np.isin(which[0], groups)
     r = subset({k: v[keep] for k, v in rows.items()}, 4)
     et = tables(2)[1][dtype]
     nsub = nsub_of(r)
     step = SUBSTEP_MM / 40
-    shifts = step * np.arange(61)
-    v, d = _scan(et, r, nsub, "fractional", shifts)
-    per_substep = v[0] / nsub                                        # one substep's light, per row
+    shifts = step * np.arange(41)
+    v, d = _scan(et, r, nsub, "fractional", shifts, direction)
+    per_substep = v[0].sum(axis=0) / nsub                           # one substep's light, per row (all sources)
     resid = np.abs(np.diff(v, axis=0) - 0.5 * step * (d[1:] + d[:-1])) / per_substep
-    assert resid.max() < 1e-2, (dtype, resid.max(axis=0))
-    if dtype == "float64":
-        vt, dtt = _scan(et, r, nsub, True, shifts)
+    assert resid.max() < 1e-2, (dtype, direction, resid.max(axis=(0, 2)))
+    vt, dtt = _scan(et, r, nsub, True, shifts, direction)
+    if direction == "y":
         jumps = np.abs(np.diff(vt, axis=0) - 0.5 * step * (dtt[1:] + dtt[:-1])) / per_substep
-        assert jumps.max() > 0.3, jumps.max(axis=0)
-        # the same derivative: the fraction correction is a value only (up to the table read at the crossing)
-        np.testing.assert_allclose(d[0], dtt[0], rtol=2e-2, atol=1e-2 * np.abs(dtt[0]).max())
+        assert jumps.max() > 0.3, jumps.max(axis=(0, 2))
+    np.testing.assert_allclose(d[0], dtt[0], rtol=2e-2, atol=1e-2 * np.abs(dtt[0]).max())
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_near_tangent_crossings_enter_and_leave(dtype):
+    # chords grazing the corner arcs (crossing cosine down to 1e-4): the two crossings of an arc lie within 0.15
+    # substep and their signs come from the roots' order (one entry, one exit), so their fractions nearly cancel and
+    # the fractional value stays within that of the substep sum per row (two crossings taken as entries would move it
+    # by up to a substep's light per arc)
+    rows = grazing_rows(np.array([1e-4, 1e-3, 4e-3]), n_dup=2)
+    nsub = nsub_of(rows)
+    et = tables(2)[1][dtype]
+
+    def run(boundary):
+        r = dict(rows, s=jnp.asarray(rows["s"], dtype), nsub=nsub)
+        return np.asarray(EJ.expected_arrivals(et, r, len(nsub), chunk=1 << 10, boundary=boundary)["counts"],
+                          np.float64)
+
+    on, fr = run(True), run("fractional")
+    diff = np.abs(fr - on) / (on / nsub)
+    assert np.all(np.isfinite(fr)) and diff.max() < 0.3, (dtype, diff)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -105,3 +137,4 @@ def test_fractional_equals_the_substep_sum_without_inner_crossings(dtype):
                                atol=1e-12 * np.abs(jac[True]).max())
     with pytest.raises(ValueError, match="boundary must be one of"):
         EJ.expected_arrivals(et, dict(rows, nsub=nsub), n, chunk=CHUNK, boundary="frac")
+    np.testing.assert_array_equal(np.asarray(run(None)["counts"]), np.asarray(run(False)["counts"]))   # None: False
