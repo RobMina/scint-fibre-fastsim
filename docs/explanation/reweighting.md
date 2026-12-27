@@ -56,7 +56,8 @@ parameters but O(records x edges x terms) work and memory.
   multiplies its weight by about exp(depth (1 - 1/k)), which overflows (above about 88 in float32, 709 in float64)
   for a large depth, so its importance weight is held at 1 at every theta (`expected` reports the count as
   `untrusted`; in `arrival_density` its delays still follow the time parameters). Float32 transport before the
-  fix of its uniforms could make such records (once in about 2^24 process draws a uniform of exactly 1 made a free
-  path NaN and the step skipped its absorption); records made since have none, and the guard stays as protection.
+  fix of its uniforms could make such records (a uniform of exactly 1, once in 2^24 draws, for a process that is off
+  in the lane's region made a free path NaN, and the step skipped its absorption); records made since should have
+  none, and the guard stays as protection.
 - The effective sample size falls away from theta0. Regenerate at the fitted point when it drops below the fraction the
   fit sets, then refit.
