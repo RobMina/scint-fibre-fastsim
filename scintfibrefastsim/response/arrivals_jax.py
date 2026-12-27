@@ -12,6 +12,12 @@ source). On the device, per chunk of rows padded to a power-of-two bucket:
 ``device_photons`` sizes kernel B from the expected count instead and leaves the arrivals on the device.
 Tables with a nonzero fibre decay time are refused (the twin has no emission draw).
 
+Substep stride (opt-in approximation, ``DeviceTable(..., stride=M)``): kernel A takes groups of M consecutive substeps
+of a row as one substep at the group's centre, with M times the photon numbers (the last group of a row takes the
+remainder, so every row keeps its photon total). Kernel A then handles about M times fewer substeps; the photons'
+emission points along the step are quantised to M substep lengths (table bins, scintillator / fibre membership and
+emission time taken at the group centre). M = 1 (the default) is the exact substep loop, the same compiled program.
+
 Draws: kernel A's Binomial(n, p) is ``jax.random.binomial`` by default (``binomial="jax"``). That sampler's draws
 depend on the array's size and contents: its rejection loop (BTRS, used where n min(p, 1 - p) > 10) runs until every
 element of the array is accepted and keeps each element's last acceptance, so an element accepted early is redrawn
@@ -65,9 +71,12 @@ class DeviceTable:
     """A photon table on the device: constants, bin edges, stacked probabilities and cumulative delay weights, in
     ``dtype`` (float32 or float64)."""
 
-    def __init__(self, L, dtype=F64, order=ORDER):
+    def __init__(self, L, dtype=F64, order=ORDER, stride=1):
         if L.fiber_decay_time != 0:
             raise NotImplementedError("arrivals_jax assumes zero fibre decay time")
+        if isinstance(stride, bool) or int(stride) != stride or stride < 1:
+            raise ValueError(f"stride must be a positive integer, not {stride!r}")
+        self.stride = int(stride)               # kernel A substep groups (module docstring); 1: the exact loop
         self.dtype = dtype = check_dtype(dtype)
         self.L = L
         T = [L.tables[k] for k in TABLES]
@@ -83,6 +92,18 @@ class DeviceTable:
         self.nb = StaticDict({k: len(v) - 1 for k, v in L.edges.items()})
         self.const = strip_constants(L)
         self.order = _static_order(order)
+
+
+def kernel_substeps(nsub, stride=1):
+    """Kernel A substeps per row: nsub, or ceil(nsub / stride) with a substep stride."""
+    nsub = np.asarray(nsub)
+    return nsub if stride == 1 else (nsub + stride - 1) // stride
+
+
+def _stride_kw(dt):
+    """kernel_a's stride argument of a table: none at stride 1 (the call as before the option)."""
+    stride = getattr(dt, "stride", 1)
+    return {} if stride == 1 else {"stride": stride}
 
 
 def row_value(rows, k):
@@ -106,11 +127,13 @@ def _flat(b, nb, names):
     return out, ok
 
 
-@partial(jax.jit, static_argnames=("SB", "nb", "const", "offsets", "order", "dtype", "binomial"))
-def kernel_a(rows, key, edges, prob, SB, nb, const, offsets, order=_static_order(ORDER), dtype=F64, binomial="jax"):
+@partial(jax.jit, static_argnames=("SB", "nb", "const", "offsets", "order", "dtype", "binomial", "stride"))
+def kernel_a(rows, key, edges, prob, SB, nb, const, offsets, order=_static_order(ORDER), dtype=F64, binomial="jax",
+             stride=1):
     """Rows (padded) -> per substep: arrivals per source [SB, 3], their table bins [SB, 3], times [SB], row ids [SB].
     ``binomial``: "jax" (default, jax.random.binomial: the draws depend on SB) or "stable" (``stable_binomial``: a
-    substep's arrivals do not depend on SB; a different random stream)."""
+    substep's arrivals do not depend on SB; a different random stream). ``stride``: substeps per kernel substep
+    (module docstring; SB then counts ``kernel_substeps``)."""
     if binomial not in BINOMIALS:
         raise ValueError(f"binomial must be one of {BINOMIALS}, not {binomial!r}")
     rows = {k: as_float(v, dtype) for k, v in rows.items()}
@@ -118,11 +141,20 @@ def kernel_a(rows, key, edges, prob, SB, nb, const, offsets, order=_static_order
     prob = as_float(prob, dtype)
     hT, hW, hL, fsep, hrx, hry, frad, crad = const
     R = rows["nsub"].shape[0]
-    ri = jnp.repeat(jnp.arange(R), rows["nsub"], total_repeat_length=SB)
-    first = jnp.cumsum(rows["nsub"]) - rows["nsub"]
-    k = jnp.arange(SB) - first[ri]
-    valid = jnp.arange(SB) < rows["nsub"].sum()
-    frac = (k.astype(dtype) + 0.5) / rows["nsub"][ri]
+    if stride == 1:
+        ri = jnp.repeat(jnp.arange(R), rows["nsub"], total_repeat_length=SB)
+        first = jnp.cumsum(rows["nsub"]) - rows["nsub"]
+        k = jnp.arange(SB) - first[ri]
+        valid = jnp.arange(SB) < rows["nsub"].sum()
+        frac = (k.astype(dtype) + 0.5) / rows["nsub"][ri]
+    else:                     # groups of `stride` substeps: centre of the group, photon numbers x its length
+        nsc = (rows["nsub"] + stride - 1) // stride
+        ri = jnp.repeat(jnp.arange(R), nsc, total_repeat_length=SB)
+        first = jnp.cumsum(nsc) - nsc
+        k = jnp.arange(SB) - first[ri]
+        valid = jnp.arange(SB) < nsc.sum()
+        mult = jnp.clip(rows["nsub"][ri] - k * stride, 0, stride)
+        frac = (k.astype(dtype) * stride + mult.astype(dtype) / 2) / rows["nsub"][ri]
     p = rows["s"][ri] + rows["d"][ri] * frac[:, None]
     t = rows["t0"][ri] + (rows["t1"][ri] - rows["t0"][ri]) * frac
     x, y, z = p[:, 0], p[:, 1], p[:, 2]
@@ -149,6 +181,8 @@ def kernel_a(rows, key, edges, prob, SB, nb, const, offsets, order=_static_order
         cols.append(jnp.where(member[name] & ok, flat, -1))
     bins = jnp.stack(cols, 1)
     n = jnp.stack([rows[c][ri] for c in COUNTS], 1)
+    if stride != 1:
+        n = n * mult[:, None]
     gbin = jnp.where(bins >= 0, bins + jnp.asarray(offsets)[None, :], 0)
     pr = jnp.minimum(prob[gbin] * (rows["dev"][ri] * jnp.exp(-rows["mu"][ri] * z))[:, None], 1.0)
     n = jnp.where((bins >= 0) & valid[:, None], n, 0)
@@ -195,10 +229,10 @@ def substep_photons(dt, rows, key, max_sub=1 << 22, binomial="jax"):
     out_s, out_c, out_t = [], [], []
     for a, b in zip(cuts[:-1], cuts[1:]):
         chunk = pad_rows(rows, a, b, bucket(b - a), dtype)
-        SB = bucket(int(nsub[a:b].sum()))
+        SB = bucket(int(kernel_substeps(nsub[a:b], getattr(dt, "stride", 1)).sum()))
         key, ka, kb = jax.random.split(key, 3)
         narr, gbin, t, ri = kernel_a(chunk, ka, dt.edges, dt.prob, SB, dt.nb, dt.const, dt.offsets, dt.order,
-                                     dtype=dtype, binomial=binomial)
+                                     dtype=dtype, binomial=binomial, **_stride_kw(dt))
         total = int(narr.sum())
         if total == 0:
             continue
@@ -215,12 +249,13 @@ def substep_photons(dt, rows, key, max_sub=1 << 22, binomial="jax"):
 ARRIVAL_SAFETY = 1.25  # kernel-B buffer = 1.25 x expected arrivals + 8 sigma + 4096; overflow flagged
 
 
-@partial(jax.jit, static_argnames=("SB", "AB", "nb", "const", "offsets", "order", "dtype", "binomial"))
+@partial(jax.jit, static_argnames=("SB", "AB", "nb", "const", "offsets", "order", "dtype", "binomial", "stride"))
 def photons_device(chunk, step, chan, key, edges, prob, cum, dsum, SB, AB, nb, const, offsets,
-                   order=_static_order(ORDER), dtype=F64, binomial="jax"):
+                   order=_static_order(ORDER), dtype=F64, binomial="jax", stride=1):
     """Kernels A and B in one call with a static arrival buffer: (step, channel, time, valid, overflow) on device."""
     ka, kb = jax.random.split(key)
-    narr, gbin, t, ri = kernel_a(chunk, ka, edges, prob, SB, nb, const, offsets, order, dtype=dtype, binomial=binomial)
+    narr, gbin, t, ri = kernel_a(chunk, ka, edges, prob, SB, nb, const, offsets, order, dtype=dtype, binomial=binomial,
+                                 **({} if stride == 1 else {"stride": stride}))
     tt, rr, valid = kernel_b(narr, gbin, t, ri, kb, cum, dsum, AB, dtype=dtype)
     return step[rr], chan[rr], tt, valid, narr.sum() > AB
 
@@ -231,11 +266,12 @@ def _take_rows(step, chan, rr, narr, AB):
 
 
 def photons_device_split(chunk, step, chan, key, edges, prob, cum, dsum, SB, AB, nb, const, offsets,
-                         order=_static_order(ORDER), dtype=F64, binomial="jax"):
+                         order=_static_order(ORDER), dtype=F64, binomial="jax", stride=1):
     """photons_device as two compiled kernels (no cross-kernel fusion, e.g. for compilers that reject the fused
     kernel); same keys, so the same photons."""
     ka, kb = jax.random.split(key)
-    narr, gbin, t, ri = kernel_a(chunk, ka, edges, prob, SB, nb, const, offsets, order, dtype=dtype, binomial=binomial)
+    narr, gbin, t, ri = kernel_a(chunk, ka, edges, prob, SB, nb, const, offsets, order, dtype=dtype, binomial=binomial,
+                                 **({} if stride == 1 else {"stride": stride}))
     tt, rr, valid = kernel_b(narr, gbin, t, ri, kb, cum, dsum, AB, dtype=dtype)
     s, c, over = _take_rows(step, chan, rr, narr, AB)
     return s, c, tt, valid, over
@@ -250,7 +286,7 @@ def device_photons(dt, rows, key, row_step_offset=0, split=False, binomial="jax"
     RB = bucket(R)
     pad = RB - R
     chunk = pad_rows(rows, 0, R, RB, dtype)
-    SB = bucket(int(nsub.sum()))
+    SB = bucket(int(kernel_substeps(nsub, getattr(dt, "stride", 1)).sum()))
     ntot = float(((rows["n_scint"] + rows["n_ck_s"] + rows["n_ck_f"]) * nsub * np.minimum(rows["dev"], 1.0)).sum())
     mu = ntot * dt.p_typical                             # expected arrivals; overflow is flagged and redone
     AB = bucket(int(ARRIVAL_SAFETY * mu + 8 * np.sqrt(mu) + 4096))
@@ -258,5 +294,5 @@ def device_photons(dt, rows, key, row_step_offset=0, split=False, binomial="jax"
     chan = jnp.asarray(np.pad(rows["chan"], (0, pad)))
     fn = photons_device_split if split else photons_device
     s, c, t, v, over = fn(chunk, step, chan, key, dt.edges, dt.prob, dt.cum, dt.dsum, SB, AB, dt.nb, dt.const,
-                          dt.offsets, dt.order, dtype=dtype, binomial=binomial)
+                          dt.offsets, dt.order, dtype=dtype, binomial=binomial, **_stride_kw(dt))
     return {"step": s, "chan": c, "time": t, "valid": v, "overflow": over}
