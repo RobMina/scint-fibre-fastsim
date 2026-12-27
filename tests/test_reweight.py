@@ -549,25 +549,69 @@ def test_target_refusals():
         rec.device(target=materials.model("rw-test-y11", y11_scale=0.7))
     with pytest.raises(ValueError, match="refl_mppc"):
         rec.device(target=materials.model("rw-test-mppc", refl_mppc=0.1))
+    fiber = materials.model("rw-test-contact", fiber_end="contact")
+    with pytest.raises(ValueError, match="fiber_end"):
+        rec.device(target=fiber)
+    m = materials.CURRENT
+    q = G4Vector.__new__(G4Vector)
+    q.e, q.v = m.qy_psppo.e.copy(), np.maximum(m.qy_psppo.v, 0.5)       # PS+PPO re-emission below 3.39 eV
+    with pytest.raises(ValueError, match="qy_psppo nonzero"):
+        rec.device(target=replace(m, name="rw-test-qy-support", qy_psppo=q))
+    with pytest.raises(ValueError, match="not registered"):
+        replace(rec, model="rw-test-unregistered").device(target="current_psppo_corrected")
+    with pytest.raises(ValueError, match="record's generating tables"):
+        replace(rec, model=low_psppo_model()).device(target="current_psppo_corrected")
+    with pytest.raises(ValueError, match="splits the Y11 table"):
+        rec.device(target=replace(m, name="rw-test-y11-split", knobs=tuple(
+            (k, 2.6 if k == "y11_long_emax" else v) for k, v in m.knobs)))
 
 
-def test_target_zero_length_gives_zero_weight():
-    """A target absorption length of 0 where the generating one is not: records whose path crosses it get weight 0,
-    the others a finite weight, and nothing is NaN."""
+@pytest.mark.parametrize("table, lo, hi, length, conv", [("abs_psppo", 3.4, 99.0, "lsc", 1),
+                                                       ("abs_y11", 3.0, 3.3, "lco", 3)])
+def test_target_zero_length_gives_zero_weight(table, lo, hi, length, conv):
+    """A target absorption length of 0 (energies lo-hi) where the generating one is not: a stage there that crossed
+    the absorber's medium or ended in it cannot occur (weight 0); one that never entered the medium is untouched;
+    nothing is NaN, and the gradient stays finite."""
     rec = _record("float64")
     m = materials.CURRENT
+    x = getattr(m, table)
     a = G4Vector.__new__(G4Vector)
-    a.e, a.v = m.abs_psppo.e.copy(), np.where(m.abs_psppo.e >= 3.4, 0.0, m.abs_psppo.v)
-    t = replace(m, name="rw-test-psppo-zero", abs_psppo=a)
+    a.e, a.v = x.e.copy(), np.where((x.e >= lo) & (x.e <= hi), 0.0, x.v)
+    t = replace(m, name=f"rw-test-zero-{table}", **{table: a})
     d = rec.device(target=t)
-    w = np.asarray(RW.weights(d, RW.generating_params(d)))
+    th0 = RW.generating_params(d)
+    w = np.asarray(RW.weights(d, th0))
     assert not np.isnan(w).any()
     A = rec.arrays
     valid = np.arange(A["E"].shape[1])[None, :] < A["nst"][:, None]
-    hit = np.any(valid & (t.abs_psppo.value(A["E"].astype(np.float64)) == 0), 1)
+    zero = valid & (a.value(A["E"].astype(np.float64)) == 0)
+    hit = np.any(zero & ((A[length] > 0) | (A["kind"] == conv)), 1)
+    spared = np.any(zero, 1) & ~hit
     assert hit.sum() > 0
     np.testing.assert_array_equal(w[hit], 0.0)
     assert np.all(np.isfinite(w[~hit])) and np.all(w[~hit] > 0)
+    ref = np.asarray(RW.weights(rec.device(target="current"), th0))
+    np.testing.assert_allclose(w[spared], ref[spared], rtol=1e-12)
+    print(f"\n[zero {table}] hit {hit.sum()} spared {spared.sum()} of {rec.n}")
+    g = jax.grad(lambda s_: jnp.sum(RW.weights(d, dict(th0, abs_psppo_scale=s_), time=False)))(1.0)
+    assert np.isfinite(float(g))
+
+
+def test_target_zero_probability_gradient_is_finite():
+    """A target quantum yield or PDE of 0 gives the paths that need it weight 0 and a finite gradient (not NaN)."""
+    rec = _record("float64")
+    m = materials.CURRENT
+    q = G4Vector.__new__(G4Vector)
+    q.e, q.v = m.qy_popop.e.copy(), np.zeros_like(m.qy_popop.v)
+    t = replace(m, name="rw-test-zero-qy-popop", qy_popop=q)
+    d = rec.device(target=t)
+    th0 = RW.generating_params(d)
+    w = np.asarray(RW.weights(d, th0))
+    has = np.any(rec.arrays["kind"] == 2, 1)
+    assert has.sum() > 0
+    np.testing.assert_array_equal(w[has], 0.0)
+    g = jax.grad(lambda s_: jnp.sum(RW.weights(d, dict(th0, qy_popop_scale=s_), time=False)))(1.0)
+    assert np.isfinite(float(g))
 
 
 def low_psppo_model():
@@ -598,7 +642,10 @@ def test_target_table_matches_a_direct_rerun():
     assert chi2 < 26.1, (chi2, pe_r, pe_d)                     # 8 bins, p = 0.001
     tot_r, tot_d = pe_r.sum(), pe_d.sum()
     assert abs(tot_r - tot_d) < 4 * math.sqrt(var_r.sum() + var_d.sum()), (tot_r, tot_d)
-    tot0, var0 = float(np.sum(e0["pe"])), float(np.sum(e0["pe_var"]))
-    assert abs(tot_r - tot0) > 5 * math.sqrt(var_r.sum() + var0), (tot_r, tot0)
+    tot0 = float(np.sum(e0["pe"]))
+    w = np.asarray(RW.weights(d, th0, time=False))
+    g = np.asarray(rec.gen, np.float64)[np.asarray(rec.arrays["lbin"])]
+    var_diff = float(np.sum((1 - w) ** 2 / g ** 2))           # the same records: the variance of the difference
+    assert abs(tot_r - tot0) > 5 * math.sqrt(var_diff), (tot_r, tot0, var_diff)
     print(f"\n[target low PS+PPO] pe reweighted {tot_r:.5f} direct {tot_d:.5f} theta0 {tot0:.5f} chi2 {chi2:.1f}"
           f" ess {float(e1['ess']) / rec.n:.3f}")

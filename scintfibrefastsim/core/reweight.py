@@ -59,8 +59,10 @@ Another table (``target``): ``PathRecord.device(target=model)`` reweights to an 
 (``TABLES``: absorption lengths, quantum yields, TiO2 reflectivity, detection efficiency) differ from the generating
 model's, at the same theta0 knobs and with everything else the same (refractive indices, emission spectra, geometry):
 w = p_target,params(path) / p_generating,theta0(path), so the parameters still scale the target's tables. Weights at
-theta0 are then not 1; they are the table change. A target value 0 where the generating value is not gives weight
-0; the reverse (a decision impossible at theta0) cannot be reweighted. Example: the PS+PPO absorption table corrected
+theta0 are then not 1; they are the table change. A target value 0 where the generating value is not gives weight 0
+to the paths that need it (an absorption length 0 to stages that cross that medium or end in that absorber); the
+reverse, a value nonzero where the generating one is 0, is refused (those paths were never generated). The record's
+generating model must be registered (with the tables the record holds). Example: the PS+PPO absorption table corrected
 from 2.32 to 3.32 eV (materials.CURRENT_PSPPO_CORRECTED) from records of the ``current`` model.
 
 The effective sample size (Kish: (sum w)^2 / sum w^2) says how far from theta0 the estimate stays useful; regenerate
@@ -321,16 +323,31 @@ def _check_target(rec, target):
     if not math.isclose(float(tm.knob("y11_long_emax", np.inf)), rec.y11_long_emax, rel_tol=1e-12):
         raise ValueError(f"target {tm.name!r} splits the Y11 table at another energy")
     gm = optics.MODELS.get(rec.model)
-    if gm is not None:                                   # everything that shapes the paths must match
-        for fld in dataclasses.fields(gm):
-            k = fld.name
-            if k in TABLES or k in ("name", "knobs"):
-                continue
-            x, y = getattr(gm, k), getattr(tm, k)
-            same = (np.array_equal(x.e, y.e) and np.array_equal(x.v, y.v)) if isinstance(x, G4Vector) else x == y
-            if not same:
-                raise ValueError(f"target {tm.name!r} differs from the generating model {gm.name!r} in {k}, which "
-                                 "shapes the paths: regenerate")
+    if gm is None:
+        raise ValueError(f"the record's generating model {rec.model!r} is not registered: register it to check that "
+                         "the target differs only in its decision tables")
+    for k in TABLES:                                     # the registered model is the one that made the record
+        e, v = rec.tables[k]
+        x = getattr(gm, k)
+        if not (np.array_equal(x.e, e) and np.array_equal(x.v, v)):
+            raise ValueError(f"the registered model {gm.name!r} differs from the record's generating tables in {k}")
+    for k in TABLES:                                     # support: a decision impossible at theta0 stays impossible
+        x, y = getattr(gm, k), getattr(tm, k)
+        grid = np.union1d(x.e, y.e)
+        grid = np.union1d(grid, 0.5 * (grid[1:] + grid[:-1]))
+        bad = (x.value(grid) == 0) & (y.value(grid) != 0)
+        if bad.any():
+            raise ValueError(f"target {tm.name!r} makes {k} nonzero where the generating model's is 0 (from "
+                             f"{grid[bad][0]:.4g} eV): those paths were never generated, so it cannot be reweighted")
+    for fld in dataclasses.fields(gm):                   # everything that shapes the paths must match
+        k = fld.name
+        if k in TABLES or k in ("name", "knobs"):
+            continue
+        x, y = getattr(gm, k), getattr(tm, k)
+        same = (np.array_equal(x.e, y.e) and np.array_equal(x.v, y.v)) if isinstance(x, G4Vector) else x == y
+        if not same:
+            raise ValueError(f"target {tm.name!r} differs from the generating model {gm.name!r} in {k}, which "
+                             "shapes the paths: regenerate")
     return tm
 
 
@@ -345,6 +362,12 @@ def _theta(drec, params):
     if bad:
         raise KeyError(f"unknown parameters {sorted(bad)}; known: {list(PARAMS)}")
     return {k: jnp.asarray(params.get(k, v), drec.f) for k, v in th0.items()}
+
+
+def _log0(x):
+    """log x, with log 0 = -inf and a zero (not NaN) gradient there: a probability of 0 gives weight 0."""
+    z = x == 0
+    return jnp.where(z, -jnp.inf, jnp.log(jnp.where(z, 1, x)))
 
 
 def log_density(drec, params, time=True, generating=False):
@@ -371,10 +394,12 @@ def log_density(drec, params, time=True, generating=False):
 
     def absorber(L, lam, lam0, k):
         ok = valid & (lam0 > 0)                            # lambda0 = 0: absorbed at once, whatever the scale
-        pos = lam > 0                                      # lambda = 0 where lambda0 > 0: the path cannot occur
+        pos = lam > 0
         ls = jnp.where(ok & pos, lam, 1)
         t = jnp.where(ok, -L / ls - jnp.where(kind == k, jnp.log(ls), 0), 0)
-        return jnp.where(ok & ~pos, -jnp.inf, t)
+        # lambda = 0 where lambda0 > 0: a stage that crossed this absorber (L > 0) or ended in it cannot occur; a
+        # stage that never entered its medium (L = 0, other conversion) survives it with probability 1
+        return jnp.where(ok & ~pos & ((L > 0) | (kind == k)), -jnp.inf, t)
 
     st = absorber(a["lsc"], lam_pp, pp0, K_PSPPO) + absorber(a["lsc"], lam_po, po0, K_POPOP) + \
         absorber(a["lco"], lam_y, yl0 + ys0, K_Y11)
@@ -388,15 +413,15 @@ def log_density(drec, params, time=True, generating=False):
     qs = jnp.where(kind == K_PSPPO, th["qy_psppo_scale"],
                    jnp.where(kind == K_POPOP, th["qy_popop_scale"], th["qy_y11_scale"]))
     okq = valid & (kind > 0) & (q0 > 0)
-    st = st + jnp.where(okq, jnp.log(jnp.where(okq, qs * qt, 1)), 0)
+    st = st + jnp.where(okq, _log0(qs * qt), 0)
     # TiO2 reflections
     R = 1 - (th["tio2_scale"] / th0["tio2_scale"]) * (1 - g4_value(T["refl_tio2"], E))
     nt = a["ntio2"]
     okt = valid & (nt > 0)
-    st = st + jnp.where(okt, nt * jnp.log(jnp.where(okt, R, 1)), 0)
+    st = st + jnp.where(okt, nt * _log0(jnp.where(okt, R, 1)), 0)
     lp = jnp.sum(st, 1)
     # scoring: absorbed by the SiPM face and detected; reflections off SiPM faces and the reflector on the way
-    lp = lp + jnp.log(th["eff_mppc_scale"] * g4_value(T["eff_mppc"], a["E_last"])) + jnp.log1p(-th["refl_mppc"])
+    lp = lp + _log0(th["eff_mppc_scale"] * g4_value(T["eff_mppc"], a["E_last"])) + jnp.log1p(-th["refl_mppc"])
     def reflections(n, R):                                 # n log R, 0 for n = 0 even at R = 0
         has = n > 0
         return jnp.where(has, n * jnp.log(jnp.where(has, R, 1)), 0)

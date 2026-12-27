@@ -38,8 +38,10 @@ returns the reweighted table and its effective sample size; `jax.grad` through i
 The same factors reweight to another table: `PathRecord.device(target=model)` puts the target model's decision
 tables (absorption lengths, quantum yields, TiO2 reflectivity, PDE) in the numerator, w = p_target,theta(path) /
 p_theta0(path), and theta still scales them. The target must match the generating model in everything that shapes
-the paths and in the theta0 knobs; the call refuses one that does not. At theta0 the weights are then the table
-change, not 1. Example: records of the `current` model reweighted to `current_psppo_corrected`, the PS+PPO
+the paths and in the theta0 knobs, and may not make a decision possible that was impossible at theta0 (a table
+nonzero where the generating one is 0); the call refuses one that does not, and needs the record's generating model
+registered. A target value 0 gives weight 0 to the paths that need that decision. At theta0 the weights are then the
+table change, not 1. Example: records of the `current` model reweighted to `current_psppo_corrected`, the PS+PPO
 absorption table with 3.32 eV where CRVStandalone prints 2.32 (`materials` docstring).
 
 ## Arrival times
