@@ -394,3 +394,72 @@ def test_zero_probabilities_give_zero_weights_not_nan():
     np.testing.assert_allclose(w[~has], 1.0, rtol=1e-12)
     g = jax.grad(lambda r: jnp.sum(RW.weights(d, dict(th0, refl_reflector=r))))(0.5)
     assert np.isfinite(float(g))
+
+
+def _absorptions(rec):
+    """Per record, the stages ended by a bulk absorption whose generating length is positive (the 1 / lambda density
+    factors of the path)."""
+    A = rec.arrays
+    E = A["E"].astype(np.float64)
+    valid = np.arange(E.shape[1])[None, :] < A["nst"][:, None]
+
+    def pos(k):
+        e, v = rec.tables[k]
+        return np.interp(E, e, v) > 0
+
+    kind = A["kind"]
+    return np.sum(valid & (((kind == 1) & pos("abs_psppo")) | ((kind == 2) & pos("abs_popop")) |
+                           ((kind == 3) & pos("abs_y11"))), 1)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_optical_depth_is_the_density_absorption_exponent(dtype):
+    """Scaling every absorption length by k changes a record's log density by depth (1 - 1/k) - n_abs log k: the
+    optical depth is the exponent the density uses. Every CI record is trusted (depth far below max_depth)."""
+    rec = _record(dtype)
+    d = rec.device()
+    th0 = RW.generating_params(d)
+    depth = rec.optical_depth()
+    assert np.all(depth >= 0) and float(depth.max()) < 50.0
+    assert int(RW.expected(d, th0)["untrusted"]) == 0
+    k = 2.0
+    th = dict(th0, abs_psppo_scale=k * th0["abs_psppo_scale"], abs_popop_scale=k * th0["abs_popop_scale"],
+              y11_scale=k * th0["y11_scale"], y11_short_scale=k * th0["y11_short_scale"])
+    dl = np.asarray(RW.log_density(d, th, time=False), np.float64) - \
+        np.asarray(RW.log_density(d, th0, time=False), np.float64)
+    want = depth * (1 - 1 / k) - _absorptions(rec) * math.log(k)
+    tol = 1e-9 if dtype == "float64" else 2e-3
+    np.testing.assert_allclose(dl, want, rtol=tol, atol=tol)
+    print(f"\n[optical depth {dtype}] {rec.n} records: max {depth.max():.3f}, mean {depth.mean():.4f}")
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_untrusted_record_keeps_weight_one(dtype):
+    """A record with an impossible path (optical depth 5000 at theta0) overflows its weight without the guard; with
+    it the record keeps weight 1 at every theta and gets no gradient, and the other records are unchanged."""
+    rec = _record(dtype)
+    A = {k: v.copy() for k, v in rec.arrays.items()}
+    e, v = rec.tables["abs_y11"]
+    short = np.flatnonzero((e >= rec.y11_long_emax) & (v > 0))
+    j = short[np.argmin(v[short])]                     # a short-component energy with the shortest Y11 length
+    i = int(np.argmax(A["nst"]))
+    last = int(A["nst"][i]) - 1
+    A["E"][i, last] = e[j]
+    A["lco"][i, last] = 5000.0 * v[j]
+    bad = replace(rec, arrays=A)
+    rest = rec.optical_depth()[i]                      # bounds the record's other stages
+    assert 5000.0 <= bad.optical_depth()[i] < 5000.0 + rest + 5.0
+    d, d_raw = bad.device(), bad.device(max_depth=np.inf)
+    th0 = RW.generating_params(d)
+    th = dict(th0, y11_short_scale=1.5 * th0["y11_short_scale"])
+    w_raw = np.asarray(RW.weights(d_raw, th))
+    assert not np.isfinite(w_raw[i])                   # exp(5000 / 3): the overflow the guard prevents
+    w = np.asarray(RW.weights(d, th))
+    assert w[i] == 1.0 and np.all(np.isfinite(w))
+    others = np.arange(rec.n) != i
+    np.testing.assert_array_equal(w[others], np.asarray(RW.weights(rec.device(), th))[others])
+    e_ = RW.expected(d, th)
+    assert int(e_["untrusted"]) == 1 and np.all(np.isfinite(np.asarray(e_["nall"])))
+    g = jax.grad(lambda s: RW.weights(d, dict(th0, y11_short_scale=s))[i])(1.5 * th0["y11_short_scale"])
+    assert float(g) == 0.0
+    np.testing.assert_array_equal(np.asarray(RW.weights(d, th0)), 1.0)
