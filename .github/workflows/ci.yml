@@ -19,7 +19,7 @@ jobs:
   pytest:
     name: pytest (Python 3.10)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -36,7 +36,8 @@ jobs:
   pytest-pinned:
     name: pytest (Python 3.13, pinned jax/numpy)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # 11 min on main (2026-12-26); 15+ on a slower runner (2026-12-27, the same tests and kernels)
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
