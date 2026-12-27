@@ -58,3 +58,82 @@ def stable_poisson(key, lam, dtype=F64):
         return jnp.zeros(lam.shape, jnp.int64)
     draw = jax.vmap(lambda k, m: jax.random.poisson(k, m, dtype=jnp.int64))
     return draw(_keys(key, lam.size), lam.ravel()).reshape(lam.shape)
+
+
+# ----------------------------------------------------------------------------------------------------- live_poisson
+
+_LIVE_POISSON_OK = None
+
+
+def _poisson_one_key():
+    """JAX's exact per-key Poisson with explicit threefry counters (the function its sharded Poisson calls with each
+    shard's slice of the flat-index counters), or None where this JAX has no such entry point."""
+    for mod in ("jax._src.random.core", "jax._src.random"):
+        try:
+            f = getattr(__import__(mod, fromlist=["_poisson_one_key"]), "_poisson_one_key")
+        except (ImportError, AttributeError):
+            continue
+        import inspect
+        if "counts" in inspect.signature(f).parameters:
+            return f
+    return None
+
+
+def _live_poisson_draw(key, lam, capacity):
+    """The draw of :func:`live_poisson` without the checks (``key`` a typed threefry2x32 key)."""
+    flat = jnp.asarray(lam).astype(jnp.float32).reshape(-1)             # jax.random.poisson casts lam to float32
+    dtype = jax.eval_shape(lambda k, m: jax.random.poisson(k, m), key, flat).dtype
+    live = flat != 0                                                     # NaN is live, as the dense draw sees it
+    idx = jnp.nonzero(live, size=capacity, fill_value=flat.size)[0].astype(jnp.int64)
+    overflow = jnp.maximum(jnp.sum(live, dtype=jnp.int32) - capacity, 0)
+    sub = jnp.where(idx < flat.size, flat[jnp.minimum(idx, flat.size - 1)], 0.0).astype(jnp.float32)
+    counts = ((idx >> 32).astype(jnp.uint32), (idx & 0xFFFFFFFF).astype(jnp.uint32))   # the dense draw's counters
+    n = _poisson_one_key()(key, sub, (capacity,), np.dtype(dtype), counts)
+    out = jnp.zeros(flat.shape, dtype).at[idx].set(n, mode="drop")
+    return out.reshape(jnp.shape(lam)), overflow
+
+
+def live_poisson_supported() -> bool:
+    """Whether :func:`live_poisson` reproduces ``jax.random.poisson`` in this JAX: it needs the per-key Poisson with
+    counters (jax 0.12.1), partitionable threefry (each element's bits from its flat index alone) and a rejection loop
+    that keeps an element's first acceptance (jax 0.12.1; earlier versions redraw accepted elements while others run,
+    so an element's draw depends on the others). Checked once against the dense draw, mixed rates, in two sizes."""
+    global _LIVE_POISSON_OK
+    if _LIVE_POISSON_OK is None:
+        ok = _poisson_one_key() is not None and bool(getattr(jax.config, "jax_threefry_partitionable", False))
+        if ok:
+            rng = np.random.default_rng(5)
+            lam = rng.choice([0.0, 0.0, 0.0, 0.3, 2.5, 9.9, 10.0, 37.0, 800.0], 257) * rng.uniform(0.5, 1.5, 257)
+            with jax.ensure_compile_time_eval():
+                key = jax.random.key(3, impl="threefry2x32")
+                ref = np.asarray(jax.random.poisson(key, jnp.asarray(lam, jnp.float32)))
+                for cap in (int((lam != 0).sum()), 300):
+                    got, over = _live_poisson_draw(key, jnp.asarray(lam, jnp.float32), cap)
+                    ok = ok and int(over) == 0 and np.array_equal(np.asarray(got), ref)
+        _LIVE_POISSON_OK = bool(ok)
+    return _LIVE_POISSON_OK
+
+
+def live_poisson(key, lam, capacity):
+    """Exactly ``jax.random.poisson(key, lam)`` (same dtype, every element bit for bit), computed for the elements with
+    ``lam != 0`` only: the others are 0 in the dense draw too (it returns 0 where lam is 0). Returns ``(counts,
+    overflow)``: at most ``capacity`` (static) nonzero rates are drawn, in flat order; ``overflow`` (int32) counts
+    the ones beyond it, which come out 0 and must be checked (fail closed). Each element gets the random bits of its own
+    flat position (the dense draw's threefry counters), so its draw does not depend on the others.
+
+    The dense exact Poisson loops over the whole array until its slowest element finishes; with mostly zero rates
+    (unlit channels) this draws only the lit ones. Under ``jax.vmap`` it matches the vmapped dense draw per key. Needs
+    a threefry2x32 key and :func:`live_poisson_supported` (raises otherwise)."""
+    if not isinstance(capacity, (int, np.integer)) or isinstance(capacity, bool) or capacity < 1:
+        raise ValueError(f"live_poisson capacity must be an integer >= 1, got {capacity!r}")
+    if not jnp.issubdtype(key.dtype, jax.dtypes.prng_key):
+        key = jax.random.wrap_key_data(key, impl=str(jax.config.jax_default_prng_impl))
+    if "threefry2x32" not in str(jax.random.key_impl(key)):
+        raise ValueError(f"live_poisson needs a threefry2x32 key (as the exact jax.random.poisson), got "
+                         f"{jax.random.key_impl(key)}")
+    if not live_poisson_supported():
+        raise RuntimeError(f"live_poisson does not reproduce jax.random.poisson in jax {jax.__version__} (needs jax "
+                           ">= 0.12.1 and jax_threefry_partitionable); use the dense draw")
+    if jnp.size(lam) == 0:
+        return jnp.asarray(jax.random.poisson(key, jnp.asarray(lam, jnp.float32))), jnp.zeros((), jnp.int32)
+    return _live_poisson_draw(key, lam, int(capacity))

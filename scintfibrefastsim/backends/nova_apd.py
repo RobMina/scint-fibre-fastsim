@@ -20,6 +20,7 @@ Three forms share these parameters:
 - :func:`expected` — deterministic expected DCS peak and hit probability per channel from expected photoelectrons
   and a channel time (NumPy or JAX; differentiable under JAX);
 - :func:`sample` — one JAX draw per channel around the same model (its mean is the expected form);
+  :func:`sample_live` gives the same draw with the photoelectron counts drawn for the lit channels only;
 - :class:`NovaAPDBackend` — the ``PhotosensorBackend`` over scored fibre-end ``Arrival`` lists (NumPy), with each
   photoelectron's own arrival time in the waveform.
 """
@@ -243,10 +244,37 @@ def sample(key, pe, time, p: APDParams = NOVA_APD, ro: Readout = NOVA_ND_READOUT
     ``groups``, below the ceiling), the recorded ADC (rounded), the time and the threshold decision (on the uncapped
     peak)."""
     import jax
+
+    return _sample(key, pe, time, p, ro, groups, jax.random.poisson)
+
+
+def sample_live(key, pe, time, p: APDParams = NOVA_APD, ro: Readout = NOVA_ND_READOUT, groups=None,
+                capacity: int = 1024):
+    """:func:`sample` bit for bit, with the photoelectron counts drawn for the lit channels only
+    (:func:`scintfibrefastsim.draws_jax.live_poisson`, at most ``capacity`` channels with ``pe != 0`` per call).
+    Every other draw (gain, per-sample noise, time jitter, ceiling) stays dense: an unlit channel still gets its noise
+    and can pass the threshold on it, as in :func:`sample`. Returns ``(charge_pe, adc, time, hit, overflow)``;
+    ``overflow`` counts the lit channels beyond ``capacity`` (their counts come out 0) and must be 0. Needs a
+    threefry2x32 key and a JAX where :func:`~scintfibrefastsim.draws_jax.live_poisson_supported` (jax >= 0.12.1)."""
+    from ..draws_jax import live_poisson
+
+    over = []
+
+    def poisson(k, lam):
+        n, o = live_poisson(k, lam, capacity)
+        over.append(o)
+        return n
+
+    out = _sample(key, pe, time, p, ro, groups, poisson)
+    return (*out, over[0])
+
+
+def _sample(key, pe, time, p, ro, groups, poisson):
+    import jax
     import jax.numpy as jnp
 
     k1, k2, k3, k4 = jax.random.split(key, 4)
-    n = jax.random.poisson(k1, pe).astype(pe.dtype)
+    n = poisson(k1, pe).astype(pe.dtype)
     q = jnp.maximum(n + jnp.sqrt(n * (p.excess_noise - 1.0)) * jax.random.normal(k2, pe.shape, pe.dtype), 0.0)
     q = coupled(q, groups, p)
     g = p.adc_per_pe
