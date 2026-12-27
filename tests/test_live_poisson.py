@@ -1,9 +1,12 @@
-"""draws_jax.live_poisson and nova_apd.sample_live (opt-in): the dense draws bit for bit, in float32 and float64, with
+"""live_poisson_jax.live_poisson and nova_apd.sample_live (opt-in): the dense draws bit for bit, in float32 and float64, with
 the photoelectron counts drawn for the nonzero rates only; overflow beyond the capacity is reported; JAX versions where
 the dense draw of an element depends on the others are refused."""
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
+import textwrap
 
 import numpy as np
 import pytest
@@ -11,7 +14,7 @@ import pytest
 jax = pytest.importorskip("jax")
 import jax.numpy as jnp  # noqa: E402
 
-from scintfibrefastsim import draws_jax as DJ  # noqa: E402
+from scintfibrefastsim import live_poisson_jax as DJ  # noqa: E402
 from scintfibrefastsim.backends import nova_apd  # noqa: E402
 
 DTYPES = ("float32", "float64")
@@ -152,3 +155,31 @@ def test_sample_live_reports_an_overflow():
     lit = int((np.asarray(pe) != 0).sum())
     *_, over = nova_apd.sample_live(jax.random.key(0), pe, time, capacity=lit - 5)
     assert int(over) == 5
+
+
+X64_OFF = textwrap.dedent("""
+    import jax, jax.numpy as jnp, numpy as np
+    jax.config.update("jax_enable_x64", False)
+    from scintfibrefastsim.backends import nova_apd
+    rng = np.random.default_rng(4)
+    pe = jnp.asarray(np.where(rng.random((24, 32)) < 0.1, rng.gamma(2.0, 30.0, (24, 32)), 0.0), jnp.float32)
+    t = jnp.asarray(rng.uniform(0.0, 400.0, (24, 32)), jnp.float32)
+    key = jax.random.PRNGKey(9)
+    ref = jax.jit(lambda k: nova_apd.sample(k, pe, t))(key)
+    got = jax.jit(lambda k: nova_apd.sample_live(k, pe, t, capacity=128))(key)
+    assert not jax.config.jax_enable_x64, "sample_live turned x64 on"
+    assert int(got[-1]) == 0
+    for a, b in zip(got[:4], ref):
+        assert a.dtype == b.dtype and np.array_equal(np.asarray(a), np.asarray(b))
+    from scintfibrefastsim import draws_jax, live_poisson_jax
+    assert draws_jax.live_poisson is live_poisson_jax.live_poisson
+    print("ok")
+""")
+
+
+@needs
+def test_sample_live_keeps_x64_off_and_matches_there():
+    """A float32 program traced with x64 off: importing and running the live draw must not turn x64 on (it would
+    change the program and miss the jit cache), and it must still give the dense hits."""
+    out = subprocess.run([sys.executable, "-c", X64_OFF], capture_output=True, text=True, timeout=600)
+    assert out.returncode == 0 and out.stdout.strip().endswith("ok"), out.stderr[-3000:]

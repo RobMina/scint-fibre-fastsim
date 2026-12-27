@@ -251,12 +251,12 @@ def sample(key, pe, time, p: APDParams = NOVA_APD, ro: Readout = NOVA_ND_READOUT
 def sample_live(key, pe, time, p: APDParams = NOVA_APD, ro: Readout = NOVA_ND_READOUT, groups=None,
                 capacity: int = 1024):
     """:func:`sample` bit for bit, with the photoelectron counts drawn for the lit channels only
-    (:func:`scintfibrefastsim.draws_jax.live_poisson`, at most ``capacity`` channels with ``pe != 0`` per call).
+    (:func:`scintfibrefastsim.live_poisson_jax.live_poisson`, at most ``capacity`` channels with ``pe != 0`` per call).
     Every other draw (gain, per-sample noise, time jitter, ceiling) stays dense: an unlit channel still gets its noise
     and can pass the threshold on it, as in :func:`sample`. Returns ``(charge_pe, adc, time, hit, overflow)``;
     ``overflow`` counts the lit channels beyond ``capacity`` (their counts come out 0) and must be 0. Needs a
-    threefry2x32 key and a JAX where :func:`~scintfibrefastsim.draws_jax.live_poisson_supported` (jax >= 0.12.1)."""
-    from ..draws_jax import live_poisson
+    threefry2x32 key and a JAX where :func:`~scintfibrefastsim.live_poisson_jax.live_poisson_supported` (jax >= 0.12.1)."""
+    from ..live_poisson_jax import live_poisson
 
     over = []
 
