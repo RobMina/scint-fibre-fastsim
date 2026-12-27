@@ -30,7 +30,7 @@ jobs:
       - name: Test
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python -m pytest -q --durations=25 --ignore=tests/test_reweight.py --ignore=tests/test_expected_fractional.py
+        run: python -m pytest -q --durations=25 --ignore=tests/test_reweight.py --ignore=tests/test_expected_fractional.py --ignore=tests/test_expected_soft.py
 
   # Pinned to the jax/numpy versions mu2e-fastsim CI uses, so goldens do not drift.
   pytest-pinned:
@@ -51,7 +51,7 @@ jobs:
       - name: Test
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python -m pytest -q --durations=25 --ignore=tests/test_reweight.py --ignore=tests/test_expected_fractional.py
+        run: python -m pytest -q --durations=25 --ignore=tests/test_reweight.py --ignore=tests/test_expected_fractional.py --ignore=tests/test_expected_soft.py
 
   # Path records and their reweighting (core.reweight): several transport runs with records, in their own job so the
   # jobs above keep their 15-minute budget. Nightly runs these with the rest.
@@ -92,6 +92,25 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: python -m pytest -q -rfE --tb=short --durations=15 tests/test_expected_fractional.py
+
+  # Soft membership (expected_jax boundary="soft"): width scans and derivative checks, in their own job too.
+  pytest-soft:
+    name: pytest soft membership (Python 3.13, pinned jax/numpy)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Install pinned
+        run: |
+          python -m pip install -e '.[test]'
+          python -m pip install 'jax==0.11.2' 'numpy==2.5.4'   # the pins of pytest-pinned: move them together
+      - name: Test
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python -m pytest -q -rfE --tb=short --durations=15 tests/test_expected_soft.py
 
   citation:
     name: citation metadata (CITATION.cff, .zenodo.json)
