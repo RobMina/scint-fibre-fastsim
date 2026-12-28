@@ -489,6 +489,56 @@ def expected(drec, params, time=True):
                 ess_time=effective_sample_size(wt), untrusted=jnp.sum(~a["trusted"]).astype(w.dtype))
 
 
+def table_tangents(drec, params=None, keys=PARAMS, time=True, select=None):
+    """Derivatives of the reweighted table in ``keys`` at ``params`` (default theta0), in the form a table consumer
+    takes: per bin the arrival count and the normalised delay distribution, as ``expected`` estimates them.
+
+    Returns a dict: ``keys``; ``nall`` [bins] and ``hta`` [bins, NT] (as ``expected``, over the selected records);
+    ``dnall`` [bins, K] and ``dhta`` [bins, NT, K], their derivatives in each key (forward mode, exact for the sample);
+    ``dlog_nall`` [bins, K] = dnall / nall (0 where nall is 0), the derivative of the log arrival probability (gen is
+    fixed); ``pmf`` [bins, NT] = hta / sum(hta), the delay distribution on the 1 ns bins floor(t + 0.5) (0 for an
+    empty bin) and ``dpmf`` [bins, NT, K] its derivative (each row sums to 0). Derivatives are per unit of each
+    parameter (``params`` units: ns for the times, 1 for scales and reflectivities).
+
+    ``time``: time weights in hta (as ``expected``); without them dhta holds only the count change of each time bin.
+    ``select``: bool [records], the records to use (default all), e.g. the even and the odd record indices: two
+    independent estimates A, B of each tangent, whose cross products A B^T carry no noise bias, where A A^T carries
+    the sampling variance of A (a Fisher matrix chained through one estimate is biased upward by it). Each half then
+    estimates the table at half the photons (nall about halves; dlog_nall and dpmf do not).
+    Cost: K forward tangents of ``expected``'s sums, memory O(records x K)."""
+    th = dict(generating_params(drec) if params is None else params)
+    keys = tuple(keys)
+    bad = set(keys) - set(drec.theta0)
+    if bad:
+        raise KeyError(f"unknown parameters {sorted(bad)}; known: {list(PARAMS)}")
+    a, nb, f = drec.a, drec.nbins, drec.f
+    lb = a["lbin"]
+    m = jnp.ones(lb.shape[0], f) if select is None else jnp.asarray(select, bool).astype(f)
+    tin = a["tns"] < NT
+    flat = lb * NT + jnp.minimum(a["tns"], NT - 1)
+
+    def tab(v):
+        p = dict(th, **{k: v[i] for i, k in enumerate(keys)})
+        w = weights(drec, p, time=False) * m
+        wt = weights(drec, p, time=True) * m if time else w
+        nall = jax.ops.segment_sum(w, lb, nb)
+        hta = jnp.zeros(nb * NT, f).at[flat].add(jnp.where(tin, wt, 0)).reshape(nb, NT)
+        return nall, hta
+
+    v0 = jnp.asarray([float(th[k]) for k in keys], f)
+    nall, hta = tab(v0)
+    dnall, dhta = jax.jacfwd(tab)(v0)
+    pos = nall > 0
+    dlog = jnp.where(pos[:, None], dnall / jnp.where(pos, nall, 1)[:, None], 0)
+    S = jnp.sum(hta, 1)
+    dS = jnp.sum(dhta, 1)
+    has = S > 0
+    Sg = jnp.where(has, S, 1)
+    pmf = jnp.where(has[:, None], hta / Sg[:, None], 0)
+    dpmf = jnp.where(has[:, None, None], (dhta - pmf[:, :, None] * dS[:, None, :]) / Sg[:, None, None], 0)
+    return dict(keys=keys, nall=nall, hta=hta, dnall=dnall, dhta=dhta, dlog_nall=dlog, pmf=pmf, dpmf=dpmf)
+
+
 # ------------------------------------------------------------------------------------- analytic delay kernel
 def _delay_chain(drec, th):
     """Per photon, the rates of its exponential delays as slots of a chain: [scintillation decay, rise, the emission
@@ -581,5 +631,5 @@ def arrival_density(drec, params, edges, terms=512, block=None):
 
 
 __all__ = ["PARAMS", "WEIGHT_PARAMS", "TIME_PARAMS", "TABLES", "PathRecord", "DeviceRecord", "model_params",
-           "generating_params", "log_density", "weights", "effective_sample_size", "expected", "delay_survival",
-           "arrival_density"]
+           "generating_params", "log_density", "weights", "effective_sample_size", "expected", "table_tangents",
+           "delay_survival", "arrival_density"]

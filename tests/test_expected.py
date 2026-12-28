@@ -194,6 +194,71 @@ def test_expected_arrivals_gradients(closure, dtype):
     check_gradient(f, np.array([1.0, 0.2, 0.5, 1.0]), dtype=dtype).assert_ok()
 
 
+def _smooth_source(L, src, dlog, dq, h):
+    """``L`` with the ``src`` table's probabilities x (1 + h dlog) and float delay weights pmf0 + h dq (pmf0: the
+    stock weights + 1, normalised; bin 3 left without delays)."""
+    import dataclasses
+    T = L.tables[src]
+    w0 = T.delays.astype(np.float64) + 1.0
+    w0[3] = 0.0
+    S0 = w0.sum(1)
+    pmf0 = w0 / np.where(S0 > 0, S0, 1.0)[:, None]
+    w = pmf0 + h * dq
+    new = A.SourceTable(np.asarray(T.prob, np.float64) * (1.0 + h * dlog), w, w.sum(1), T.emis, T.emis_sum)
+    return dataclasses.replace(L, tables={**L.tables, src: new})
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_table_tangent_is_the_derivative_of_the_table_arrays(dtype):
+    """ExpectedTable.tangent against central differences of the device arrays of tables moved along it (exact: the
+    arrays are at most quadratic in the step), for one source; zero for the others; dpmf beyond the table's delay
+    bins is dropped; and the counts of expected_arrivals move along the tangent as their finite difference."""
+    rng = np.random.default_rng(11)
+    L = _table(rng)
+    src = "ckscint"
+    N, D = L.tables[src].delays.shape
+    dlog = rng.normal(size=N)
+    dq = rng.normal(size=(N, D))
+    dq -= dq.mean(1, keepdims=True)
+    dq[3] = 0.0
+    h = 1e-5                     # keeps every delay weight positive (the arrays are exact in h: no truncation)
+    Lp, Lm, L0 = (_smooth_source(L, src, dlog, dq, s) for s in (h, -h, 0.0))
+    ap, am = EJ.ExpectedTable(Lp, "float64").arrays, EJ.ExpectedTable(Lm, "float64").arrays
+    et = EJ.ExpectedTable(L0, dtype)
+    tan = et.tangent(src, dlog, dq)
+    fd = jax.tree_util.tree_map(lambda x, y: (np.asarray(x) - np.asarray(y)) / (2 * h), ap, am)
+    tol = 1e-7 if dtype == "float64" else 2e-5
+    flat_t, tree_t = jax.tree_util.tree_flatten(tan)
+    flat_f, tree_f = jax.tree_util.tree_flatten(fd)
+    assert tree_t == tree_f
+    for a, b in zip(flat_t, flat_f):
+        assert np.asarray(a).dtype == np.dtype(dtype)
+        np.testing.assert_allclose(np.asarray(a, np.float64), b, rtol=tol, atol=tol * max(1e-12, np.abs(b).max()))
+    assert np.abs(np.asarray(tan["timed"][src]["cdf"])).max() > 0
+    for k in tan["timed"]:
+        if k != src:
+            assert not np.any(np.asarray(tan["timed"][k]["yield_"]))
+            assert not np.any(np.asarray(tan["mean"][k]["yield_"]))
+    longer = et.tangent(src, dlog, np.c_[dq, rng.normal(size=(N, 7))])
+    for a, b in zip(jax.tree_util.tree_leaves(longer), flat_t):
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+    # through the forward: d counts / ds of the arrays et.arrays + s tangent, against the tables at +-h
+    if dtype == "float64":
+        rows = _rows(np.random.default_rng(12))
+        nslots = 40
+        SB = EJ.capacity(rows["nsub"], 1 << 12)
+
+        def counts(e, arrays=None):
+            return EJ.expected_arrivals(e, rows, nslots, interpolation="linear", chunk=1 << 12, SB=SB, arrays=arrays,
+                                        boundary=False)["counts"]
+        _, jv = jax.jvp(lambda s: counts(et, jax.tree_util.tree_map(lambda a, t: a + s * t, et.arrays, tan)),
+                        (jnp.float64(0.0),), (jnp.float64(1.0),))
+        cp, cm = (np.asarray(counts(EJ.ExpectedTable(x, "float64"))) for x in (Lp, Lm))
+        fdc = (cp - cm) / (2 * h)
+        np.testing.assert_allclose(np.asarray(jv), fdc, rtol=1e-6, atol=1e-9 * np.abs(fdc).max())
+        assert np.abs(fdc).max() > 0
+
+
 def test_position_gradient_exists_in_linear_mode(closure):
     L, rows, nslots, _, _ = closure
     et = EJ.ExpectedTable(L, "float64")
