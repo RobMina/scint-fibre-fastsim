@@ -213,6 +213,112 @@ def test_gradients_match_finite_differences(dtype):
     assert np.all(ad != 0)                                     # every parameter acts on the table
 
 
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_table_tangents_are_the_table_derivatives(dtype):
+    """table_tangents: at theta0 the transport's nall and hta, their derivatives those of ``expected`` (forward mode),
+    the two record halves adding up to the whole, dlog_nall and dpmf the derivatives of log nall and of the normalised
+    hta, and every parameter acting (the weight parameters on the counts, the time parameters on the delays)."""
+    r = _run(dtype, CAP)
+    d = r["path_record"].device()
+    th0 = RW.generating_params(d)
+    keys = RW.PARAMS
+    tt = RW.table_tangents(d)
+    assert tt["keys"] == keys
+    np.testing.assert_array_equal(np.asarray(tt["nall"]), r["nall"].astype(np.float64))
+    np.testing.assert_array_equal(np.asarray(tt["hta"]), r["hta"].astype(np.float64))
+
+    def tab(v):
+        e = RW.expected(d, dict(th0, **dict(zip(keys, v))))
+        return e["nall"], e["hta"]
+    v0 = jnp.asarray([th0[k] for k in keys], d.f)
+    jn, jh = jax.jacfwd(tab)(v0)
+    rt = 1e-12 if dtype == "float64" else 1e-5
+    for got, ref in ((tt["dnall"], jn), (tt["dhta"], jh)):
+        ref = np.asarray(ref, np.float64)
+        np.testing.assert_allclose(np.asarray(got, np.float64), ref, rtol=rt, atol=rt * np.abs(ref).max())
+    n = d.a["lbin"].shape[0]
+    even = np.arange(n) % 2 == 0
+    ta, tb = RW.table_tangents(d, select=even), RW.table_tangents(d, select=~even)
+    for k in ("nall", "hta", "dnall", "dhta"):
+        whole = np.asarray(tt[k], np.float64)
+        np.testing.assert_allclose(np.asarray(ta[k], np.float64) + np.asarray(tb[k], np.float64), whole,
+                                   rtol=rt, atol=rt * max(1.0, np.abs(whole).max()), err_msg=k)
+    assert 0 < float(ta["nall"].sum()) < float(tt["nall"].sum())
+
+    def logs(v):
+        nall, hta = tab(v)
+        S = jnp.sum(hta, 1)
+        return jnp.log(nall), hta / S[:, None]
+    jl, jp = jax.jacfwd(logs)(v0)
+    full = (np.asarray(tt["nall"]) > 0) & (np.asarray(tt["hta"]).sum(1) > 0)
+    assert full.sum() >= 4
+    for got, ref in ((tt["dlog_nall"], jl), (tt["dpmf"], jp)):
+        ref = np.asarray(ref, np.float64)[full]
+        np.testing.assert_allclose(np.asarray(got, np.float64)[full], ref, rtol=10 * rt,
+                                   atol=10 * rt * np.abs(ref).max())
+    np.testing.assert_allclose(np.asarray(tt["dpmf"], np.float64).sum(1), 0.0, atol=10 * rt)
+    np.testing.assert_allclose(np.asarray(tt["pmf"], np.float64)[full].sum(1), 1.0, rtol=10 * rt)
+    acts_n = np.abs(np.asarray(tt["dnall"])).max(0) > 0
+    acts_t = np.abs(np.asarray(tt["dpmf"])).max((0, 1)) > 0
+    for i, k in enumerate(keys):
+        if k in RW.WEIGHT_PARAMS:
+            assert acts_n[i], k
+        else:  # v6 (the default) counts every arrival: the delays cannot move the probability
+            assert acts_t[i] and not acts_n[i], k
+    with pytest.raises(KeyError):
+        RW.table_tangents(d, keys=("abs_psppo_scale", "nope"))
+    with pytest.raises(ValueError):
+        RW.table_tangents(d, select=np.ones(3, bool))
+    with pytest.raises(ValueError):
+        RW.table_tangents(d, convention="v7")
+    # a partial params dict overrides theta0 in part
+    tp = RW.table_tangents(d, params={"y11_scale": th0["y11_scale"]}, keys=("y11_scale", "tau_y11"))
+    sub = np.asarray(tt["dnall"], np.float64)[:, [keys.index("y11_scale"), keys.index("tau_y11")]]
+    np.testing.assert_allclose(np.asarray(tp["dnall"], np.float64), sub, rtol=rt, atol=rt * np.abs(sub).max())
+    assert float(tt["untrusted"].sum()) == float(RW.expected(d, th0)["untrusted"])
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_table_tangents_current_convention_and_target(dtype):
+    """convention "current" counts the arrivals inside both histograms (the transport's ht) for the probability and
+    the delays alike, with the derivatives of that count; with a target table the values and derivatives are those of
+    the reweighted target table."""
+    r = _run(dtype, CAP)
+    d = r["path_record"].device()
+    th0 = RW.generating_params(d)
+    keys = ("abs_psppo_scale", "tio2_scale", "tau_y11")
+    tc = RW.table_tangents(d, keys=keys, convention="current")
+    assert tc["convention"] == "current"
+    ht = r["ht"].astype(np.float64)
+    np.testing.assert_array_equal(np.asarray(tc["nall"], np.float64), ht.sum(1))
+    np.testing.assert_array_equal(np.asarray(tc["hta"], np.float64), ht)
+    a = d.a
+    both = (a["tns"] < NT) & (a["nem"] < NE)
+
+    def ref(v):
+        p = dict(th0, **dict(zip(keys, v)))
+        w = jnp.where(both, RW.weights(d, p, time=False), 0)
+        wt = jnp.where(both, RW.weights(d, p, time=True), 0)
+        nall = jax.ops.segment_sum(w, a["lbin"], d.nbins)
+        hta = jnp.zeros(d.nbins * NT, d.f).at[a["lbin"] * NT + jnp.minimum(a["tns"], NT - 1)].add(wt)
+        return nall, hta.reshape(d.nbins, NT)
+    jn, jh = jax.jacfwd(ref)(jnp.asarray([th0[k] for k in keys], d.f))
+    rt = 1e-12 if dtype == "float64" else 1e-5
+    for got, want in ((tc["dnall"], jn), (tc["dhta"], jh)):
+        want = np.asarray(want, np.float64)
+        np.testing.assert_allclose(np.asarray(got, np.float64), want, rtol=rt, atol=rt * np.abs(want).max())
+    dt = _record(dtype).device(target="current_psppo_corrected")
+    tt = RW.table_tangents(dt, keys=keys)
+    e = RW.expected(dt, th0)
+    np.testing.assert_allclose(np.asarray(tt["nall"]), np.asarray(e["nall"]), rtol=rt)
+
+    def tab(v):
+        ee = RW.expected(dt, dict(th0, **dict(zip(keys, v))))
+        return ee["nall"]
+    jt = np.asarray(jax.jacfwd(tab)(jnp.asarray([th0[k] for k in keys], dt.f)), np.float64)
+    np.testing.assert_allclose(np.asarray(tt["dnall"], np.float64), jt, rtol=rt, atol=rt * np.abs(jt).max())
+
+
 def test_reweighting_matches_a_direct_rerun():
     """The table reweighted from theta0 to NEAR agrees, within statistics, with a transport run at NEAR (another
     seed): per-bin expected counts, the mean arrival time (importance weights and the analytic delay kernel) and the

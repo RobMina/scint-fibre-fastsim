@@ -51,6 +51,30 @@ integrates the delays: the arrival time is the transit time plus a sum of expone
 computed exactly by uniformization (equal decay times included). That costs no effective sample size in the time
 parameters but O(records x edges x terms) work and memory.
 
+## Table tangents
+
+`table_tangents(drec, keys=...)` gives the derivatives of the reweighted table in each parameter, per bin: of the log
+arrival count (`dlog_nall`, the log arrival probability, since the generated count is fixed) and of the normalised
+delay distribution on the 1 ns bins (`dpmf`). These are what a consumer of the table needs to chain the optical
+parameters through its own forward model, for example a Fisher matrix in the optical parameters.
+`response.expected_jax.ExpectedTable.tangent(source, dlogprob, dpmf)` turns them, placed at the record's bins, into a
+tangent of the table's device arrays, which `expected_arrivals(..., arrays=et.arrays + s x tangent)` takes. Relative
+derivatives carry over from the records to a table made from another sample of the same model; `dpmf` is absolute.
+
+What counts as an arrival follows the table's writer (`convention=`). `"v6"` (the default; the released Mu2e tables)
+counts every arrival for the probability and the arrivals with a delay below `NT` for the delay distribution, so the
+emission-time parameters move only the delays. `"current"` (CRVStandalone's encoding) counts only the arrivals inside
+both histograms (delay below `NT` and fewer than `NE` fibre emissions) for both, so the time parameters also move the
+probability a little. A tangent must be applied to a table written in the same convention.
+
+The table stores its delay distribution on its own `D` bins, renormalised there; `tangent` cuts `dpmf` to those bins
+and renormalises it alike, and gives no tangent to bins whose probability is 0. Records deeper than the trust limit
+keep weight 1 and so carry no derivative: `untrusted` gives their number per bin.
+
+A tangent estimated from records carries their sampling noise, and a Fisher matrix built from one estimate is biased
+upward by that noise. `select=` takes a record mask: with the even and the odd records the two halves are independent
+estimates, and their cross products carry no such bias.
+
 ## Limits
 
 - Every probability must stay in [0, 1] at theta: nothing clips a quantum yield or efficiency scaled above 1.

@@ -8,7 +8,7 @@
 | `binning.Binning` | Photon-source bins |
 | `optics` / `materials` | Geant4-matched optical building blocks; `current` model; `current_psppo_corrected` (the PS+PPO absorption table with 3.32 eV where CRVStandalone prints 2.32; `model(psppo_abs_corrected=True)`) |
 | `transport` / `run` | JAX device transport and host driver (`stats` includes `package_version`); opt-in per-photon path records (`Config.record_capacity`, `generate(record=...)` returns `path_record`) |
-| `reweight` | Route R-W: `PathRecord` (`save`, `load`, `device` with `target=` another model's decision tables, `bytes_per_photon`, `optical_depth`), `weights`, `expected` (the reweighted table: `nall`, `hta`, `hea`, `pe`, `pe_var`, `ess`, `untrusted`), `arrival_density` (delays integrated analytically), `delay_survival`, `PARAMS` / `WEIGHT_PARAMS` / `TIME_PARAMS`; exact and differentiable in JAX ([explanation](../explanation/reweighting.md)) |
+| `reweight` | Route R-W: `PathRecord` (`save`, `load`, `device` with `target=` another model's decision tables, `bytes_per_photon`, `optical_depth`), `weights`, `expected` (the reweighted table: `nall`, `hta`, `hea`, `pe`, `pe_var`, `ess`, `untrusted`), `table_tangents` (the table's derivatives as a table consumer takes them: d log nall and d of the normalised delay distribution, in the table writer's `convention` (`CONVENTIONS`), optionally per record half), `arrival_density` (delays integrated analytically), `delay_survival`, `PARAMS` / `WEIGHT_PARAMS` / `TIME_PARAMS`; exact and differentiable in JAX ([explanation](../explanation/reweighting.md)) |
 
 ## `scintfibrefastsim.backends`
 

@@ -214,6 +214,57 @@ class ExpectedTable:
                                  dtype=self.dtype, _checked=True)
         return ({k: one(k, a) for k, a in arrays["timed"].items()}, {k: one(k, a) for k, a in arrays["mean"].items()})
 
+    def tangent(self, source, dlogprob=None, dpmf=None):
+        """A tangent of ``self.arrays`` (same structure, device arrays in the table's dtype; zero for the other sources,
+        the delay edges and the axis edges) for a change of the ``source`` table given per bin, in the table's bin
+        order: ``dlogprob`` [N], the change of the log arrival probability; ``dpmf`` [N, D'], the change of the
+        normalised delay distribution on the 1 ns delay bins j = 0 .. D' - 1, e.g. the ``dlog_nall`` and ``dpmf``
+        columns of ``core.reweight.table_tangents`` placed at the records' bins, with the ``convention`` the table was
+        written in (the Mu2e v6 tables: ``"v6"``). dlogprob is relative and carries over to a table made from another
+        sample of the same model; dpmf is absolute (a change of the distribution, applied to this table's).
+
+        The timed yield moves by prob x dlogprob; its delay CDF on the edges j - 1/2 by the cumulative sum of the
+        delay-distribution change below each edge, for the edges 1 .. D - 1 of the table's D delay bins (edge 0 stays
+        0, the edges from D on stay 1); the mean table's channels by d prob and d (prob x mean delay). The table holds
+        its distribution on its D delay bins, renormalised there (``_delay_cdf``: delay weights / their sum), so dpmf is
+        cut to those bins and renormalised alike: q - pmf_table x sum(q) (the mass beyond the last stored bin is below
+        the stock writers' rounding, 1/510 per bin). The quantised stock weights themselves have no derivative. Bins
+        with probability 0 get no tangent."""
+        if source not in self.timed:
+            raise KeyError(f"unknown source {source!r}; known: {list(self.timed)}")
+        T = self.timed[source]
+        prob = np.asarray(T._yield, np.float64)[:, 0]                 # [N]
+        F = np.asarray(T._cdf, np.float64)[:, 0, :]                   # [N, D + 2]
+        de = np.asarray(T.delay_edges, np.float64)
+        N, E = F.shape
+        D = E - 2
+        dp = np.zeros(N) if dlogprob is None else prob * np.asarray(dlogprob, np.float64).reshape(N)
+        dF = np.zeros((N, E))
+        if dpmf is not None:
+            q = np.asarray(dpmf, np.float64)
+            if q.ndim != 2 or q.shape[0] != N:
+                raise ValueError(f"dpmf must have shape [{N}, D'], got {q.shape}")
+            q = np.pad(q, ((0, 0), (0, max(0, D - q.shape[1]))))[:, :D]
+            ptab = np.diff(F, axis=1)[:, :D]                          # the table's distribution on its D bins
+            q = q - ptab * q.sum(1, keepdims=True)                    # renormalised on those bins: rows sum to 0
+            dF[:, 1:D + 1] = np.cumsum(q, axis=1)
+            dF[:, D] = 0.0                                            # = the sum of q, up to rounding
+        dF[prob == 0] = 0.0
+        mid = 0.5 * (de[1:] + de[:-1])
+        md = np.sum(mid * np.diff(F, axis=1), axis=1)
+        dmd = np.sum(mid * np.diff(dF, axis=1), axis=1)
+        dt = self.dtype
+
+        def zeros(tree):
+            return jax.tree_util.tree_map(jnp.zeros_like, tree)
+        out = dict(timed={k: zeros(v) for k, v in self.arrays["timed"].items()},
+                   mean={k: zeros(v) for k, v in self.arrays["mean"].items()},
+                   edges=zeros(self.arrays["edges"]))
+        out["timed"][source]["yield_"] = jnp.asarray(dp[:, None], dt)
+        out["timed"][source]["cdf"] = jnp.asarray(dF[:, None, :], dt)
+        out["mean"][source]["yield_"] = jnp.asarray(np.stack([dp, dp * md + prob * dmd], -1), dt)
+        return out
+
 
 def _find_bin(edges, v):
     """``arrivals.find_bin`` on the device (both edges inclusive; -1 outside)."""
