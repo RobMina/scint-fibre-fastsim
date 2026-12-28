@@ -489,16 +489,29 @@ def expected(drec, params, time=True):
                 ess_time=effective_sample_size(wt), untrusted=jnp.sum(~a["trusted"]).astype(w.dtype))
 
 
-def table_tangents(drec, params=None, keys=PARAMS, time=True, select=None):
-    """Derivatives of the reweighted table in ``keys`` at ``params`` (default theta0), in the form a table consumer
-    takes: per bin the arrival count and the normalised delay distribution, as ``expected`` estimates them.
+CONVENTIONS = ("v6", "current")
 
-    Returns a dict: ``keys``; ``nall`` [bins] and ``hta`` [bins, NT] (as ``expected``, over the selected records);
-    ``dnall`` [bins, K] and ``dhta`` [bins, NT, K], their derivatives in each key (forward mode, exact for the sample);
-    ``dlog_nall`` [bins, K] = dnall / nall (0 where nall is 0), the derivative of the log arrival probability (gen is
-    fixed); ``pmf`` [bins, NT] = hta / sum(hta), the delay distribution on the 1 ns bins floor(t + 0.5) (0 for an
-    empty bin) and ``dpmf`` [bins, NT, K] its derivative (each row sums to 0). Derivatives are per unit of each
-    parameter (``params`` units: ns for the times, 1 for scales and reflectivities).
+
+def table_tangents(drec, params=None, keys=PARAMS, time=True, select=None, convention="v6"):
+    """Derivatives of the reweighted table in ``keys`` at ``params`` (default theta0; a partial dict overrides theta0
+    in part), in the form a table consumer takes: per bin the arrival count and the normalised delay distribution.
+
+    ``convention``: which arrivals the table counts, as the stock writers do (Mu2e lookup tables):
+
+    * ``"v6"`` (default; the released tables): the arrival probability counts every arrival (``nall``), the delay
+      histogram the arrivals inside it (time bin floor(t + 0.5) < NT, ``hta``);
+    * ``"current"`` (CRVStandalone): only arrivals inside both the time and the emission histogram (time bin < NT and
+      fiber emissions < NE) count, for the probability and the delays alike.
+
+    Returns a dict: ``keys``; ``convention``; ``nall`` [bins] and ``hta`` [bins, NT], the counted arrivals and their
+    delay histogram (over the selected records); ``dnall`` [bins, K] and ``dhta`` [bins, NT, K], their derivatives in
+    each key (forward mode, exact for the sample); ``dlog_nall`` [bins, K] = dnall / nall (0 where nall is 0), the
+    derivative of the log arrival probability (gen is fixed); ``pmf`` [bins, NT] = hta / sum(hta), the delay
+    distribution (0 for an empty bin) and ``dpmf`` [bins, NT, K] its derivative (each row sums to 0); ``untrusted``
+    [bins], the selected untrusted records per bin (PathRecord.device: they keep weight 1 and add no derivative, so a
+    bin's dlog_nall is diluted by their share). Derivatives are per unit of each parameter (ns for the times, 1 for
+    scales and reflectivities). With ``"v6"`` the time parameters leave nall unchanged (every arrival counts
+    whenever it arrives); with ``"current"`` they move it through the arrivals that cross the 150 ns window.
 
     ``time``: time weights in hta (as ``expected``); without them dhta holds only the count change of each time bin.
     ``select``: bool [records], the records to use (default all), e.g. the even and the odd record indices: two
@@ -506,23 +519,35 @@ def table_tangents(drec, params=None, keys=PARAMS, time=True, select=None):
     the sampling variance of A (a Fisher matrix chained through one estimate is biased upward by it). Each half then
     estimates the table at half the photons (nall about halves; dlog_nall and dpmf do not).
     Cost: K forward tangents of ``expected``'s sums, memory O(records x K)."""
-    th = dict(generating_params(drec) if params is None else params)
+    if convention not in CONVENTIONS:
+        raise ValueError(f"convention must be one of {CONVENTIONS}, got {convention!r}")
+    th = dict(drec.theta0, **(params or {}))
     keys = tuple(keys)
-    bad = set(keys) - set(drec.theta0)
+    bad = (set(keys) | set(th)) - set(drec.theta0)
     if bad:
         raise KeyError(f"unknown parameters {sorted(bad)}; known: {list(PARAMS)}")
     a, nb, f = drec.a, drec.nbins, drec.f
     lb = a["lbin"]
-    m = jnp.ones(lb.shape[0], f) if select is None else jnp.asarray(select, bool).astype(f)
+    n = lb.shape[0]
+    if select is None:
+        m = jnp.ones(n, f)
+    else:
+        sel = jnp.asarray(select, bool)
+        if sel.shape != (n,):
+            raise ValueError(f"select must be a bool mask of shape ({n},), got {sel.shape}")
+        m = sel.astype(f)
     tin = a["tns"] < NT
+    both = tin & (a["nem"] < NE)
+    counted = both if convention == "current" else None
+    inhist = both if convention == "current" else tin
     flat = lb * NT + jnp.minimum(a["tns"], NT - 1)
 
     def tab(v):
         p = dict(th, **{k: v[i] for i, k in enumerate(keys)})
         w = weights(drec, p, time=False) * m
         wt = weights(drec, p, time=True) * m if time else w
-        nall = jax.ops.segment_sum(w, lb, nb)
-        hta = jnp.zeros(nb * NT, f).at[flat].add(jnp.where(tin, wt, 0)).reshape(nb, NT)
+        nall = jax.ops.segment_sum(w if counted is None else jnp.where(counted, w, 0), lb, nb)
+        hta = jnp.zeros(nb * NT, f).at[flat].add(jnp.where(inhist, wt, 0)).reshape(nb, NT)
         return nall, hta
 
     v0 = jnp.asarray([float(th[k]) for k in keys], f)
@@ -536,7 +561,9 @@ def table_tangents(drec, params=None, keys=PARAMS, time=True, select=None):
     Sg = jnp.where(has, S, 1)
     pmf = jnp.where(has[:, None], hta / Sg[:, None], 0)
     dpmf = jnp.where(has[:, None, None], (dhta - pmf[:, :, None] * dS[:, None, :]) / Sg[:, None, None], 0)
-    return dict(keys=keys, nall=nall, hta=hta, dnall=dnall, dhta=dhta, dlog_nall=dlog, pmf=pmf, dpmf=dpmf)
+    untr = jax.ops.segment_sum(jnp.where(a["trusted"], 0, m), lb, nb)
+    return dict(keys=keys, convention=convention, nall=nall, hta=hta, dnall=dnall, dhta=dhta, dlog_nall=dlog, pmf=pmf,
+                dpmf=dpmf, untrusted=untr)
 
 
 # ------------------------------------------------------------------------------------- analytic delay kernel
@@ -632,4 +659,4 @@ def arrival_density(drec, params, edges, terms=512, block=None):
 
 __all__ = ["PARAMS", "WEIGHT_PARAMS", "TIME_PARAMS", "TABLES", "PathRecord", "DeviceRecord", "model_params",
            "generating_params", "log_density", "weights", "effective_sample_size", "expected", "table_tangents",
-           "delay_survival", "arrival_density"]
+           "CONVENTIONS", "delay_survival", "arrival_density"]

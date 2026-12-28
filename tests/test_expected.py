@@ -242,6 +242,17 @@ def test_table_tangent_is_the_derivative_of_the_table_arrays(dtype):
     longer = et.tangent(src, dlog, np.c_[dq, rng.normal(size=(N, 7))])
     for a, b in zip(jax.tree_util.tree_leaves(longer), flat_t):
         np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+    # a pmf derivative on more bins than the table (rows not summing to 0 over its D bins): the tangent is that of
+    # the table renormalised on its D bins, and the last cdf edge stays at 1
+    dr = rng.normal(size=(N, D))
+    dr[3] = 0.0
+    assert np.abs(dr.sum(1)).max() > 1e-3
+    tr = et.tangent(src, dlog, np.c_[dr, rng.normal(size=(N, 5))])
+    ap, am = (EJ.ExpectedTable(_smooth_source(L, src, dlog, dr, s_), "float64").arrays for s_ in (h, -h))
+    fd = jax.tree_util.tree_map(lambda x, y: (np.asarray(x) - np.asarray(y)) / (2 * h), ap, am)
+    for a, b in zip(jax.tree_util.tree_leaves(tr), jax.tree_util.tree_leaves(fd)):
+        np.testing.assert_allclose(np.asarray(a, np.float64), b, rtol=tol, atol=tol * max(1e-12, np.abs(b).max()))
+    assert not np.any(np.asarray(tr["timed"][src]["cdf"])[..., D])
     # through the forward: d counts / ds of the arrays et.arrays + s tangent, against the tables at +-h
     if dtype == "float64":
         rows = _rows(np.random.default_rng(12))

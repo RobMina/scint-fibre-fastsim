@@ -218,14 +218,18 @@ class ExpectedTable:
         """A tangent of ``self.arrays`` (same structure, device arrays in the table's dtype; zero for the other sources,
         the delay edges and the axis edges) for a change of the ``source`` table given per bin, in the table's bin
         order: ``dlogprob`` [N], the change of the log arrival probability; ``dpmf`` [N, D'], the change of the
-        normalised delay distribution on the 1 ns delay bins j = 0 .. D' - 1 (rows summing to 0), e.g. the
-        ``dlog_nall`` and ``dpmf`` columns of ``core.reweight.table_tangents`` placed at the records' bins.
+        normalised delay distribution on the 1 ns delay bins j = 0 .. D' - 1, e.g. the ``dlog_nall`` and ``dpmf``
+        columns of ``core.reweight.table_tangents`` placed at the records' bins, with the ``convention`` the table was
+        written in (the Mu2e v6 tables: ``"v6"``). dlogprob is relative and carries over to a table made from another
+        sample of the same model; dpmf is absolute (a change of the distribution, applied to this table's).
 
-        The timed yield moves by prob x dlogprob; its delay CDF on the edges j - 1/2 by the cumulative sum of dpmf
-        below each edge, for the edges 1 .. D of the table's D delay bins (edge 0 stays 0 and the last edge 1); the
-        mean table's channels by d prob and d (prob x mean delay). The tangent is that of the table as ``_delay_cdf``
-        reads it: delay weights proportional to the distribution (the quantised stock weights have no derivative), cut
-        at the table's last delay bin (dpmf beyond it is dropped)."""
+        The timed yield moves by prob x dlogprob; its delay CDF on the edges j - 1/2 by the cumulative sum of the
+        delay-distribution change below each edge, for the edges 1 .. D - 1 of the table's D delay bins (edge 0 stays
+        0, the edges from D on stay 1); the mean table's channels by d prob and d (prob x mean delay). The table holds
+        its distribution on its D delay bins, renormalised there (``_delay_cdf``: delay weights / their sum), so dpmf is
+        cut to those bins and renormalised alike: q - pmf_table x sum(q) (the mass beyond the last stored bin is below
+        the stock writers' rounding, 1/510 per bin). The quantised stock weights themselves have no derivative. Bins
+        with probability 0 get no tangent."""
         if source not in self.timed:
             raise KeyError(f"unknown source {source!r}; known: {list(self.timed)}")
         T = self.timed[source]
@@ -241,7 +245,11 @@ class ExpectedTable:
             if q.ndim != 2 or q.shape[0] != N:
                 raise ValueError(f"dpmf must have shape [{N}, D'], got {q.shape}")
             q = np.pad(q, ((0, 0), (0, max(0, D - q.shape[1]))))[:, :D]
+            ptab = np.diff(F, axis=1)[:, :D]                          # the table's distribution on its D bins
+            q = q - ptab * q.sum(1, keepdims=True)                    # renormalised on those bins: rows sum to 0
             dF[:, 1:D + 1] = np.cumsum(q, axis=1)
+            dF[:, D] = 0.0                                            # = the sum of q, up to rounding
+        dF[prob == 0] = 0.0
         mid = 0.5 * (de[1:] + de[:-1])
         md = np.sum(mid * np.diff(F, axis=1), axis=1)
         dmd = np.sum(mid * np.diff(dF, axis=1), axis=1)

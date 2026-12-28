@@ -263,10 +263,60 @@ def test_table_tangents_are_the_table_derivatives(dtype):
     for i, k in enumerate(keys):
         if k in RW.WEIGHT_PARAMS:
             assert acts_n[i], k
-        else:
+        else:  # v6 (the default) counts every arrival: the delays cannot move the probability
             assert acts_t[i] and not acts_n[i], k
     with pytest.raises(KeyError):
         RW.table_tangents(d, keys=("abs_psppo_scale", "nope"))
+    with pytest.raises(ValueError):
+        RW.table_tangents(d, select=np.ones(3, bool))
+    with pytest.raises(ValueError):
+        RW.table_tangents(d, convention="v7")
+    # a partial params dict overrides theta0 in part
+    tp = RW.table_tangents(d, params={"y11_scale": th0["y11_scale"]}, keys=("y11_scale", "tau_y11"))
+    sub = np.asarray(tt["dnall"], np.float64)[:, [keys.index("y11_scale"), keys.index("tau_y11")]]
+    np.testing.assert_allclose(np.asarray(tp["dnall"], np.float64), sub, rtol=rt, atol=rt * np.abs(sub).max())
+    assert float(tt["untrusted"].sum()) == float(RW.expected(d, th0)["untrusted"])
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_table_tangents_current_convention_and_target(dtype):
+    """convention "current" counts the arrivals inside both histograms (the transport's ht) for the probability and
+    the delays alike, with the derivatives of that count; with a target table the values and derivatives are those of
+    the reweighted target table."""
+    r = _run(dtype, CAP)
+    d = r["path_record"].device()
+    th0 = RW.generating_params(d)
+    keys = ("abs_psppo_scale", "tio2_scale", "tau_y11")
+    tc = RW.table_tangents(d, keys=keys, convention="current")
+    assert tc["convention"] == "current"
+    ht = r["ht"].astype(np.float64)
+    np.testing.assert_array_equal(np.asarray(tc["nall"], np.float64), ht.sum(1))
+    np.testing.assert_array_equal(np.asarray(tc["hta"], np.float64), ht)
+    a = d.a
+    both = (a["tns"] < NT) & (a["nem"] < NE)
+
+    def ref(v):
+        p = dict(th0, **dict(zip(keys, v)))
+        w = jnp.where(both, RW.weights(d, p, time=False), 0)
+        wt = jnp.where(both, RW.weights(d, p, time=True), 0)
+        nall = jax.ops.segment_sum(w, a["lbin"], d.nbins)
+        hta = jnp.zeros(d.nbins * NT, d.f).at[a["lbin"] * NT + jnp.minimum(a["tns"], NT - 1)].add(wt)
+        return nall, hta.reshape(d.nbins, NT)
+    jn, jh = jax.jacfwd(ref)(jnp.asarray([th0[k] for k in keys], d.f))
+    rt = 1e-12 if dtype == "float64" else 1e-5
+    for got, want in ((tc["dnall"], jn), (tc["dhta"], jh)):
+        want = np.asarray(want, np.float64)
+        np.testing.assert_allclose(np.asarray(got, np.float64), want, rtol=rt, atol=rt * np.abs(want).max())
+    dt = _record(dtype).device(target="current_psppo_corrected")
+    tt = RW.table_tangents(dt, keys=keys)
+    e = RW.expected(dt, th0)
+    np.testing.assert_allclose(np.asarray(tt["nall"]), np.asarray(e["nall"]), rtol=rt)
+
+    def tab(v):
+        ee = RW.expected(dt, dict(th0, **dict(zip(keys, v))))
+        return ee["nall"]
+    jt = np.asarray(jax.jacfwd(tab)(jnp.asarray([th0[k] for k in keys], dt.f)), np.float64)
+    np.testing.assert_allclose(np.asarray(tt["dnall"], np.float64), jt, rtol=rt, atol=rt * np.abs(jt).max())
 
 
 def test_reweighting_matches_a_direct_rerun():
