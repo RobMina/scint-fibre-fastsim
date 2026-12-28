@@ -25,6 +25,12 @@ SiPM                    photon detection efficiency relative to its maximum as t
                         ``refl_mppc``
 ======================  ==============================================================================================
 
+The PS+PPO absorption energies list 2.32 eV between 3.28 and 3.36 eV, where 3.32 belongs. Taken as printed, the
+table re-sorts that point next to the other 2.32 eV point, which gives a spurious absorption-length dip at
+2.28-2.32 eV (falling to 290 mm instead of about 4 m) and 310 mm instead of 290 mm at 3.32 eV. ``model`` keeps the table as printed (the
+``current`` model, as CRVStandalone runs it); ``psppo_abs_corrected=True`` uses 3.32 eV (registered as
+``current_psppo_corrected``).
+
 Two constants were tuned in CRVStandalone to strip test-beam data rather than taken from a publication: the Y11
 attenuation scale (0.85; the code comment says 0.84) and the TiO2 scale (0.75). ``model`` exposes both, and every
 other choice that distinguishes one version of the model from another, as arguments.
@@ -106,6 +112,8 @@ _QY_PSPPO = (0.0, 0.0, 0.94, 0.94, 0.78, 0.74, 0.67, 0.63, 0.6, 0.65, 0.68, 0.57
 _E_ABS_PSPPO = (2.0, 2.04, 2.08, 2.12, 2.16, 2.2, 2.24, 2.28, 2.32, 2.36, 2.4, 2.44, 2.48, 2.52, 2.56, 2.6, 2.64,
     2.68, 2.72, 2.76, 2.8, 2.84, 2.88, 2.92, 2.96, 3.0, 3.04, 3.08, 3.12, 3.16, 3.2, 3.24, 3.28, 2.32, 3.36, 3.4,
     3.44, 3.48, 3.52, 3.56, 3.6, 3.64, 3.68, 3.72, 15.75)
+_PSPPO_TYPO = 33                     # _E_ABS_PSPPO[33] is printed 2.32 between 3.28 and 3.36 (3.32 belongs)
+_E_ABS_PSPPO_CORRECTED = _E_ABS_PSPPO[:_PSPPO_TYPO] + (3.32,) + _E_ABS_PSPPO[_PSPPO_TYPO + 1:]
 _ABS_PSPPO_CM = (449.0, 361.0, 449.0, 449.0, 439.0, 430.0, 421.0, 421.0, 396.0, 404.0, 396.0, 389.0, 381.0, 367.0,
     355.0, 342.0, 331.0, 321.0, 311.0, 297.0, 285.0, 273.0, 253.0, 241.0, 230.0, 220.0, 202.0, 180.0, 135.0, 92.0,
     72.0, 56.0, 39.0, 29.0, 23.0, 8.43, 2.05, 0.637, 0.191, 0.11, 0.0287, 0.00382, 0.00106, 0.001, 0.001)
@@ -139,14 +147,15 @@ DEFAULT_POPOP_EMISSION = (_E_EM_POPOP, _EM_POPOP)
 def model(name="current", *, pmma_uv=0.15, y11_scale=0.85, tio2_scale=0.75, tau_y11=10.0,
           em_ppo=DEFAULT_PPO_EMISSION, qy_psppo=_QY_PSPPO, tau_psppo=1.36, em_popop=DEFAULT_POPOP_EMISSION,
           qy_popop=(0.97, 0.97), tau_popop=1.12, scint_decay=1.36, scint_rise=1.0, refl_mppc=0.20,
-          refl_reflector=0.83, fiber_end="gap", rough_fiber_air=True):
+          refl_reflector=0.83, fiber_end="gap", rough_fiber_air=True, psppo_abs_corrected=False):
     """An optical model built on these tables. The defaults are the ``current`` CRVStandalone model.
 
     pmma_uv: PMMA = polystyrene - pmma_uv above 4.5 eV; y11_scale: Y11 attenuation scale (below 2.53 eV);
     tio2_scale: R_TiO2 = 1 - tio2_scale (1 - R_measured); em_ppo / em_popop: (energies, weights);
     qy_psppo: PS+PPO quantum yields on the table's energies; qy_popop: POPOP yield at (2.0, 15.75) eV;
     tau_*: decay times (ns); fiber_end: "gap" (1 um air, epoxy window, SiPM) or "contact" (SiPM or reflector disc on
-    the fiber end); rough_fiber_air: the fiber/air interfaces are unified ground surfaces (sigma SIGMA_FIBER_END).
+    the fiber end); rough_fiber_air: the fiber/air interfaces are unified ground surfaces (sigma SIGMA_FIBER_END);
+    psppo_abs_corrected: the PS+PPO absorption table with 3.32 eV where CRVStandalone prints 2.32 (module docstring).
     """
     pmma = G4Vector(_E_RINDEX_PMMA, [r - pmma_uv if i >= 21 else r for i, r in enumerate(_RINDEX_PMMA_BASE)])
     return O.Model(
@@ -162,7 +171,8 @@ def model(name="current", *, pmma_uv=0.15, y11_scale=0.85, tio2_scale=0.75, tau_
         tau_y11=tau_y11,
         em_ppo=G4Vector(*em_ppo),
         qy_psppo=G4Vector(_E_QY_PSPPO, qy_psppo),
-        abs_psppo=G4Vector(_E_ABS_PSPPO, [a * 10.0 for a in _ABS_PSPPO_CM]),
+        abs_psppo=G4Vector(_E_ABS_PSPPO_CORRECTED if psppo_abs_corrected else _E_ABS_PSPPO,
+                           [a * 10.0 for a in _ABS_PSPPO_CM]),
         tau_psppo=tau_psppo,
         em_popop=G4Vector(*em_popop),
         qy_popop=G4Vector((2.0, 15.75), qy_popop),
@@ -176,11 +186,13 @@ def model(name="current", *, pmma_uv=0.15, y11_scale=0.85, tio2_scale=0.75, tau_
         refl_reflector=refl_reflector,
         fiber_end=fiber_end,
         rough_fiber_air=rough_fiber_air,
-        knobs=(("y11_scale", float(y11_scale)), ("tio2_scale", float(tio2_scale)), ("y11_long_emax", Y11_LONG_EMAX)),
+        knobs=(("y11_scale", float(y11_scale)), ("tio2_scale", float(tio2_scale)), ("y11_long_emax", Y11_LONG_EMAX))
+        + ((("psppo_abs_corrected", 1.0),) if psppo_abs_corrected else ()),
     )
 
 
 CURRENT = O.register(model("current"))
+CURRENT_PSPPO_CORRECTED = O.register(model("current_psppo_corrected", psppo_abs_corrected=True))
 
 # module-level aliases of the current model (tests and documentation)
 RINDEX_PS, RINDEX_PMMA, RINDEX_FPE, RINDEX_EPOXY = CURRENT.rindex_ps, CURRENT.rindex_pmma, CURRENT.rindex_fpe, \

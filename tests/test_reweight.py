@@ -6,6 +6,7 @@ transport runs once per dtype with records on, once with them off (float64) and 
 """
 from __future__ import annotations
 
+import dataclasses
 import functools
 import math
 from dataclasses import replace
@@ -463,3 +464,190 @@ def test_untrusted_record_keeps_weight_one(dtype):
     g = jax.grad(lambda s: RW.weights(d, dict(th0, y11_short_scale=s))[i])(1.5 * th0["y11_short_scale"])
     assert float(g) == 0.0
     np.testing.assert_array_equal(np.asarray(RW.weights(d, th0)), 1.0)
+
+
+# ----------------------------------------------------------------------------------------------- target tables
+def test_corrected_psppo_table():
+    """The PS+PPO absorption table with 3.32 eV where CRVStandalone prints 2.32: no duplicate energy, no dip at
+    2.28-2.32 eV, 290 mm at 3.32 eV; identical elsewhere and in every other part of the model."""
+    s, c = materials.CURRENT, optics.get("current_psppo_corrected")
+    assert c is materials.CURRENT_PSPPO_CORRECTED
+    assert np.all(np.diff(c.abs_psppo.e) > 0) and np.sum(np.diff(s.abs_psppo.e) == 0) == 1
+    assert s.abs_psppo.value(2.30) < 2300.0 and s.abs_psppo.value(2.319) < 400.0     # the dip of the printed table
+    assert c.abs_psppo.value(2.30) == pytest.approx(0.5 * (4210.0 + 3960.0))
+    assert c.abs_psppo.value(3.32) == pytest.approx(290.0) and s.abs_psppo.value(3.32) == pytest.approx(310.0)
+    x = np.linspace(2.0, 15.75, 20001)
+    away = ~(((x > 2.28) & (x < 2.32)) | ((x > 3.28) & (x < 3.36)))
+    np.testing.assert_array_equal(c.abs_psppo.value(x)[away], s.abs_psppo.value(x)[away])
+    for f in dataclasses.fields(s):
+        if f.name in ("name", "knobs", "abs_psppo"):
+            continue
+        a, b = getattr(s, f.name), getattr(c, f.name)
+        if isinstance(a, G4Vector):
+            np.testing.assert_array_equal(a.e, b.e)
+            np.testing.assert_array_equal(a.v, b.v)
+        else:
+            assert a == b, f.name
+    assert c.knob("psppo_abs_corrected", 0.0) == 1.0 and s.knob("psppo_abs_corrected", 0.0) == 0.0
+
+
+def _psppo_log_ratio(rec, target):
+    """Per record, log p_target / p_generating of the PS+PPO absorption decisions (float64, numpy): the only factor
+    a target differing in abs_psppo changes."""
+    A = rec.arrays
+    e, v = rec.tables["abs_psppo"]
+    g = G4Vector.__new__(G4Vector)
+    g.e, g.v = np.asarray(e, np.float64), np.asarray(v, np.float64)
+    E = A["E"].astype(np.float64)
+    l0, lt = g.value(E), target.abs_psppo.value(E)
+    valid = np.arange(E.shape[1])[None, :] < A["nst"][:, None]
+    L = A["lsc"].astype(np.float64)
+    term = -L * (1 / lt - 1 / l0) + np.where(A["kind"] == 1, np.log(l0 / lt), 0)
+    return np.sum(np.where(valid, term, 0), 1)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_target_table_weights_are_the_table_ratio(dtype):
+    """Reweighting to the corrected PS+PPO table: the weight is exactly the ratio of the PS+PPO absorption
+    densities; the generating model as target changes nothing; the parameters still scale the target's table."""
+    rec = _record(dtype)
+    d0, ds = rec.device(), rec.device(target="current")
+    th0 = RW.generating_params(d0)
+    near = dict(th0, **NEAR)
+    tol = 1e-12 if dtype == "float64" else 1e-6
+    np.testing.assert_allclose(np.asarray(RW.weights(ds, near)), np.asarray(RW.weights(d0, near)), rtol=tol)
+    dc = rec.device(target="current_psppo_corrected")
+    assert dc.target == "current_psppo_corrected" and d0.target is None
+    lw = np.log(np.asarray(RW.weights(dc, th0), np.float64))
+    want = _psppo_log_ratio(rec, materials.CURRENT_PSPPO_CORRECTED)
+    atol = 1e-9 if dtype == "float64" else 1e-3
+    np.testing.assert_allclose(lw, want, rtol=0, atol=atol)
+    moved = np.abs(want) > 1e-6
+    assert moved.sum() >= 20, moved.sum()
+    e_c, e_0 = RW.expected(dc, th0), RW.expected(d0, th0)
+    assert float(e_c["ess"]) > 0.9 * rec.n
+    assert float(np.sum(e_c["nall"])) == pytest.approx(float(np.sum(e_0["nall"])), rel=0.05)
+    # the scale applies to the target's table: at abs_psppo_scale k the PS+PPO lengths are k x corrected
+    k = 0.8
+    lk = np.log(np.asarray(RW.weights(dc, dict(th0, abs_psppo_scale=k), time=False), np.float64))
+    lk0 = np.log(np.asarray(RW.weights(d0, dict(th0, abs_psppo_scale=k), time=False), np.float64))
+    t = materials.CURRENT_PSPPO_CORRECTED
+    scaled = replace(t, abs_psppo=G4Vector(t.abs_psppo.e, k * t.abs_psppo.v))
+    np.testing.assert_allclose(lk, _psppo_log_ratio(rec, scaled), rtol=0, atol=10 * atol)
+    assert not np.allclose(lk, lk0)
+    g = jax.grad(lambda s: jnp.sum(RW.weights(dc, dict(th0, abs_psppo_scale=s), time=False)))(1.0)
+    assert np.isfinite(float(g))
+
+
+def test_target_refusals():
+    """A target that differs in what shapes the paths, or in the theta0 knobs, is refused."""
+    rec = _record("float64")
+    other_em = replace(materials.CURRENT, name="rw-test-em", em_ppo=G4Vector((2.0, 15.75), (1.0, 1.0)))
+    with pytest.raises(ValueError, match="em_ppo"):
+        rec.device(target=other_em)
+    with pytest.raises(ValueError, match="y11_scale"):
+        rec.device(target=materials.model("rw-test-y11", y11_scale=0.7))
+    with pytest.raises(ValueError, match="refl_mppc"):
+        rec.device(target=materials.model("rw-test-mppc", refl_mppc=0.1))
+    fiber = materials.model("rw-test-contact", fiber_end="contact")
+    with pytest.raises(ValueError, match="fiber_end"):
+        rec.device(target=fiber)
+    m = materials.CURRENT
+    q = G4Vector.__new__(G4Vector)
+    q.e, q.v = m.qy_psppo.e.copy(), np.maximum(m.qy_psppo.v, 0.5)       # PS+PPO re-emission below 3.39 eV
+    with pytest.raises(ValueError, match="qy_psppo nonzero"):
+        rec.device(target=replace(m, name="rw-test-qy-support", qy_psppo=q))
+    with pytest.raises(ValueError, match="not registered"):
+        replace(rec, model="rw-test-unregistered").device(target="current_psppo_corrected")
+    with pytest.raises(ValueError, match="record's generating tables"):
+        replace(rec, model=low_psppo_model()).device(target="current_psppo_corrected")
+    with pytest.raises(ValueError, match="splits the Y11 table"):
+        rec.device(target=replace(m, name="rw-test-y11-split", knobs=tuple(
+            (k, 2.6 if k == "y11_long_emax" else v) for k, v in m.knobs)))
+
+
+@pytest.mark.parametrize("table, lo, hi, length, conv", [("abs_psppo", 3.4, 99.0, "lsc", 1),
+                                                       ("abs_y11", 3.0, 3.3, "lco", 3)])
+def test_target_zero_length_gives_zero_weight(table, lo, hi, length, conv):
+    """A target absorption length of 0 (energies lo-hi) where the generating one is not: a stage there that crossed
+    the absorber's medium or ended in it cannot occur (weight 0); one that never entered the medium is untouched;
+    nothing is NaN, and the gradient stays finite."""
+    rec = _record("float64")
+    m = materials.CURRENT
+    x = getattr(m, table)
+    a = G4Vector.__new__(G4Vector)
+    a.e, a.v = x.e.copy(), np.where((x.e >= lo) & (x.e <= hi), 0.0, x.v)
+    t = replace(m, name=f"rw-test-zero-{table}", **{table: a})
+    d = rec.device(target=t)
+    th0 = RW.generating_params(d)
+    w = np.asarray(RW.weights(d, th0))
+    assert not np.isnan(w).any()
+    A = rec.arrays
+    valid = np.arange(A["E"].shape[1])[None, :] < A["nst"][:, None]
+    E = A["E"].astype(np.float64)
+    zero = valid & (a.value(E) == 0)
+    hit = np.any(zero & ((A[length] > 0) | (A["kind"] == conv)), 1)
+    same = a.value(E) == x.value(E)                    # zeroing the points also changes the neighbouring intervals
+    spared = np.any(zero, 1) & ~hit & np.all(~valid | zero | same, 1)
+    assert hit.sum() > 0
+    np.testing.assert_array_equal(w[hit], 0.0)
+    assert np.all(np.isfinite(w[~hit])) and np.all(w[~hit] > 0)
+    ref = np.asarray(RW.weights(rec.device(target="current"), th0))
+    np.testing.assert_allclose(w[spared], ref[spared], rtol=1e-12)
+    print(f"\n[zero {table}] hit {hit.sum()} spared {spared.sum()} of {rec.n}")
+    g = jax.grad(lambda s_: jnp.sum(RW.weights(d, dict(th0, abs_psppo_scale=s_), time=False)))(1.0)
+    assert np.isfinite(float(g))
+
+
+def test_target_zero_probability_gradient_is_finite():
+    """A target quantum yield or PDE of 0 gives the paths that need it weight 0 and a finite gradient (not NaN)."""
+    rec = _record("float64")
+    m = materials.CURRENT
+    q = G4Vector.__new__(G4Vector)
+    q.e, q.v = m.qy_popop.e.copy(), np.zeros_like(m.qy_popop.v)
+    t = replace(m, name="rw-test-zero-qy-popop", qy_popop=q)
+    d = rec.device(target=t)
+    th0 = RW.generating_params(d)
+    w = np.asarray(RW.weights(d, th0))
+    has = np.any(rec.arrays["kind"] == 2, 1)
+    assert has.sum() > 0
+    np.testing.assert_array_equal(w[has], 0.0)
+    g = jax.grad(lambda s_: jnp.sum(RW.weights(d, dict(th0, qy_popop_scale=s_), time=False)))(1.0)
+    assert np.isfinite(float(g))
+
+
+def low_psppo_model():
+    """A table no parameter reaches: PS+PPO absorption lengths x 0.1 below 3.3 eV, unchanged above."""
+    name = "rw-test-psppo-low"
+    if name not in optics.MODELS:
+        m = materials.CURRENT
+        v = np.where(m.abs_psppo.e < 3.3, 0.1, 1.0) * m.abs_psppo.v
+        a = G4Vector.__new__(G4Vector)
+        a.e, a.v = m.abs_psppo.e.copy(), v
+        optics.register(replace(m, name=name, abs_psppo=a))
+    return name
+
+
+def test_target_table_matches_a_direct_rerun():
+    """Reweighting to a table that no parameter reaches agrees, within statistics, with a transport run with that
+    table (another seed), and moves the table by much more than the statistics."""
+    rec = _record("float64")
+    d = rec.device(target=low_psppo_model())
+    direct = _run("float64", 0, model=low_psppo_model(), seed=3)
+    th0 = RW.generating_params(d)
+    e1 = jax.jit(lambda d_: RW.expected(d_, th0))(d)
+    e0 = jax.jit(lambda d_: RW.expected(d_, th0))(rec.device())
+    pe_d = direct["nall"] / direct["gen"]
+    var_d = direct["nall"] / direct["gen"] ** 2
+    pe_r, var_r = np.asarray(e1["pe"]), np.asarray(e1["pe_var"])
+    chi2 = float(np.sum((pe_r - pe_d) ** 2 / (var_r + var_d)))
+    assert chi2 < 26.1, (chi2, pe_r, pe_d)                     # 8 bins, p = 0.001
+    tot_r, tot_d = pe_r.sum(), pe_d.sum()
+    assert abs(tot_r - tot_d) < 4 * math.sqrt(var_r.sum() + var_d.sum()), (tot_r, tot_d)
+    tot0 = float(np.sum(e0["pe"]))
+    w = np.asarray(RW.weights(d, th0, time=False))
+    g = np.asarray(rec.gen, np.float64)[np.asarray(rec.arrays["lbin"])]
+    var_diff = float(np.sum((1 - w) ** 2 / g ** 2))           # the same records: the variance of the difference
+    assert abs(tot_r - tot0) > 5 * math.sqrt(var_diff), (tot_r, tot0, var_diff)
+    print(f"\n[target low PS+PPO] pe reweighted {tot_r:.5f} direct {tot_d:.5f} theta0 {tot0:.5f} chi2 {chi2:.1f}"
+          f" ess {float(e1['ess']) / rec.n:.3f}")
