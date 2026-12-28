@@ -253,9 +253,14 @@ def test_table_tangent_is_the_derivative_of_the_table_arrays(dtype):
                                         boundary=False)["counts"]
         _, jv = jax.jvp(lambda s: counts(et, jax.tree_util.tree_map(lambda a, t: a + s * t, et.arrays, tan)),
                         (jnp.float64(0.0),), (jnp.float64(1.0),))
-        cp, cm = (np.asarray(counts(EJ.ExpectedTable(x, "float64"))) for x in (Lp, Lm))
-        fdc = (cp - cm) / (2 * h)
-        np.testing.assert_allclose(np.asarray(jv), fdc, rtol=1e-6, atol=1e-9 * np.abs(fdc).max())
+        # counts are linear in the tables, so the difference is exact up to rounding: |counts| eps / h; a larger
+        # step than above (still keeping every delay weight positive) puts that floor below the checked size
+        hf = 3e-4
+        cp, cm = (np.asarray(counts(EJ.ExpectedTable(_smooth_source(L, src, dlog, dq, s_), "float64")))
+                  for s_ in (hf, -hf))
+        fdc = (cp - cm) / (2 * hf)
+        floor = 1e-14 * np.abs(cp).max() / hf
+        np.testing.assert_allclose(np.asarray(jv), fdc, rtol=1e-6, atol=max(floor, 1e-9 * np.abs(fdc).max()))
         assert np.abs(fdc).max() > 0
 
 
