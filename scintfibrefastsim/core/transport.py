@@ -177,13 +177,28 @@ def squares32(ctr, key):
     return ((x * x + z) >> jnp.uint64(32)).astype(jnp.uint32)
 
 
+F32_BELOW_ONE = float(np.nextafter(np.float32(1), np.float32(0)))     # 1 - 2**-24, the largest float32 below 1
+
+
 def uniforms(base, offsets, key, f):
-    """Uniforms in (0, 1): base [N] uint64 counters, offsets a static tuple/range -> [N, len(offsets)]."""
+    """Uniforms in (0, 1): base [N] uint64 counters, offsets a static tuple/range -> [N, len(offsets)].
+
+    float64 uses the 32 random bits, (u + 1/2) / 2**32. float32 uses the top 24: (v + 1/2) / 2**24 is not
+    representable for v >= 2**23 and rounds to an integer, so the top value v = 2**24 - 1 would give exactly 1.0
+    (once in 2**24 draws); it is clamped to the largest float32 below 1. Every other value is unchanged."""
     off = jnp.asarray(np.asarray(offsets, np.uint64))
     u = squares32(base[:, None] + off[None, :], key)
     if f == jnp.float64:
         return (u.astype(jnp.float64) + 0.5) * (1.0 / 4294967296.0)
-    return ((u >> jnp.uint32(8)).astype(jnp.float32) + jnp.float32(0.5)) * jnp.float32(1.0 / 16777216.0)
+    x = ((u >> jnp.uint32(8)).astype(jnp.float32) + jnp.float32(0.5)) * jnp.float32(1.0 / 16777216.0)
+    return jnp.minimum(x, jnp.float32(F32_BELOW_ONE))
+
+
+def free_path(u, lam):
+    """Exponential free path -log(u) * lam for uniforms u in (0, 1): inf where lam is inf (the process is off in the
+    lane's region), never the NaN of 0 * inf. A NaN length would make the step skip every process (a NaN compares
+    false) and run to the next boundary, through a whole fibre on the helix shortcut."""
+    return jnp.where(jnp.isinf(lam), jnp.asarray(jnp.inf, lam.dtype), -jnp.log(u) * lam)
 
 
 # ------------------------------------------------------------------------------------------------ vector helpers
@@ -690,7 +705,7 @@ class Kernel:
         lam1 = jnp.where(reg == SCINT, g4_value(T.abs_psppo, E), jnp.inf)
         lam2 = jnp.where(reg == SCINT, g4_value(T.abs_popop, E), jnp.inf)
         lam3 = jnp.where(reg == CORE, g4_value(T.abs_y11, E), jnp.inf)
-        t1, t2, t3 = (-jnp.log(U[:, i]) * lam for i, lam in enumerate((lam1, lam2, lam3)))
+        t1, t2, t3 = (free_path(U[:, i], lam) for i, lam in enumerate((lam1, lam2, lam3)))
         tp = jnp.minimum(jnp.minimum(t1, t2), t3)
         evp = jnp.where(t1 <= jnp.minimum(t2, t3), E_PSPPO, jnp.where(t2 <= t3, E_POPOP, E_Y11))
 

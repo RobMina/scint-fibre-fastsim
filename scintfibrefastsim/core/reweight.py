@@ -53,7 +53,8 @@ lambda for every absorber; default 50, survival below e^-50) is a path the densi
 is not trusted. Its importance weight is held at 1 at every theta (it keeps its theta0 contribution and its weight gets
 no gradient; in ``arrival_density`` its delays still follow the time parameters), so one such record cannot overflow a
 table. A NaN depth is not trusted either. ``PathRecord.optical_depth`` gives the depths; ``expected`` reports the count
-(``untrusted``).
+(``untrusted``). Float32 records made before transport.uniforms was clamped below 1 can hold such paths (a uniform of
+exactly 1 made a free path NaN, and the step skipped its absorption).
 
 The effective sample size (Kish: (sum w)^2 / sum w^2) says how far from theta0 the estimate stays useful; regenerate
 at the fitted point when it drops below the fraction a fit sets.
